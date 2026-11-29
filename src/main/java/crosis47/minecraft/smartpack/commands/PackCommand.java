@@ -16,8 +16,11 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import net.kyori.adventure.translation.GlobalTranslator;
 import org.bukkit.Bukkit;
 import org.bukkit.FluidCollisionMode;
+import org.bukkit.GameEvent;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Sound;
+import org.bukkit.SoundCategory;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -238,7 +241,7 @@ public final class PackCommand implements Listener {
             }
         }
 
-        executePack(player, PackRequest.manual());
+        executePack(player, PackRequest.command(null));
         return true;
     }
 
@@ -276,7 +279,7 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        executePack(player, PackRequest.chest(chestInventory));
+        executePack(player, PackRequest.command(chestInventory));
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -903,8 +906,15 @@ public final class PackCommand implements Listener {
                 return;
             }
 
+            boolean checkForPackNoise = request.fromCommand() && !execution.packedRecipeWithoutSmallRecipeBypass
+                    && !craftingState.hasNearbyTable()
+                    && plugin.getConfig().getBoolean("activation.noise_without_crafting_table", false);
             PackResult result = pack(player, request.targetInventory(player), craftingState, execution, request);
             execution.merge(result);
+
+            if (checkForPackNoise && execution.packedRecipeWithoutSmallRecipeBypass) {
+                playPackNoiseIfAwayFromCraftingTable(player);
+            }
 
             if (!request.settleInventory()) {
                 finishPackExecution(player, craftingState, execution, result, request);
@@ -1217,6 +1227,15 @@ public final class PackCommand implements Listener {
     }
 
     private CraftingRequirementState getCraftingRequirementState(final Player player) {
+        boolean bypassForSmallRecipes = plugin.getConfig().getBoolean(
+                "requirements.bypass_crafting_table_for_small_recipes",
+                true
+        );
+        int bypassMaxRatioIn = Math.max(0, plugin.getConfig().getInt(
+                "requirements.small_recipe_bypass_max_ratio_in",
+                4
+        ));
+
         if (plugin.isSmartPackerItemModeEnabled()) {
             return new CraftingRequirementState(
                     true,
@@ -1225,8 +1244,8 @@ public final class PackCommand implements Listener {
                     0,
                     false,
                     false,
-                    false,
-                    0
+                    bypassForSmallRecipes,
+                    bypassMaxRatioIn
             );
         }
 
@@ -1249,8 +1268,8 @@ public final class PackCommand implements Listener {
                     range,
                     false,
                     false,
-                    true,
-                    4
+                    bypassForSmallRecipes,
+                    bypassMaxRatioIn
             );
         }
 
@@ -1261,15 +1280,6 @@ public final class PackCommand implements Listener {
             case INVENTORY_OR_NEARBY -> !hasInventoryTable && isNearCraftingTable(player, range);
             case DISABLED, INVENTORY_ONLY -> false;
         };
-
-        boolean bypassForSmallRecipes = plugin.getConfig().getBoolean(
-                "requirements.bypass_crafting_table_for_small_recipes",
-                true
-        );
-        int bypassMaxRatioIn = Math.max(0, plugin.getConfig().getInt(
-                "requirements.small_recipe_bypass_max_ratio_in",
-                4
-        ));
 
         return new CraftingRequirementState(
                 true,
@@ -1290,6 +1300,17 @@ public final class PackCommand implements Listener {
 
     private int getCraftingTableRange() {
         return Math.max(0, plugin.getConfig().getInt("requirements.crafting_table_range", 5));
+    }
+
+    private void playPackNoiseIfAwayFromCraftingTable(final Player player) {
+        Location location = player.getLocation();
+        if (isNearCraftingTable(location, getCraftingTableRange())) {
+            return;
+        }
+
+        World world = player.getWorld();
+        world.playSound(location, Sound.BLOCK_SMITHING_TABLE_USE, SoundCategory.BLOCKS, 1.0f, 1.0f);
+        world.sendGameEvent(player, GameEvent.BLOCK_ACTIVATE, location.toVector());
     }
 
     private boolean usesInventoryCraftingTableRequirement(final CraftingTableMode mode) {
@@ -1371,7 +1392,7 @@ public final class PackCommand implements Listener {
             return true;
         }
 
-        if (craftingState.bypassForSmallRecipes() && ratioIn <= craftingState.bypassMaxRatioIn()) {
+        if (craftingState.qualifiesForSmallRecipeBypass(ratioIn)) {
             return true;
         }
 
@@ -1408,20 +1429,7 @@ public final class PackCommand implements Listener {
             final PackExecution execution,
             final PackRequest request
     ) {
-        ConfigurationSection packSection = plugin.getConfig().getConfigurationSection("pack");
-        if (packSection == null) {
-            plugin.getLogger().warning("Missing 'pack' section in config.yml");
-            return new PackResult(
-                    0,
-                    false,
-                    false,
-                    false,
-                    false,
-                    0,
-                    Collections.emptyMap(),
-                    Collections.emptyList()
-            );
-        }
+        ConfigurationSection packSection = plugin.getPackRecipes();
 
         execution.syncTrackedInventory(
                 countContentsByMaterial(inventory.getStorageContents()),
@@ -1549,9 +1557,6 @@ public final class PackCommand implements Listener {
 
             hadValidAttempt = true;
 
-            boolean bypassed = craftingState.bypassForSmallRecipes()
-                    && ratioIn <= craftingState.bypassMaxRatioIn();
-
             if (!isCraftingRequirementSatisfiedForRecipe(craftingState, ratioIn)) {
                 blockedByCraftingRequirement = true;
                 continue;
@@ -1577,8 +1582,10 @@ public final class PackCommand implements Listener {
                 passProduced += attempt.produced();
                 madeAnyChange = true;
 
-                if (bypassed) {
+                if (craftingState.qualifiesForSmallRecipeBypass(ratioIn)) {
                     usedSmallRecipeBypass = true;
+                } else {
+                    execution.packedRecipeWithoutSmallRecipeBypass = true;
                 }
 
                 execution.recordSuccessfulConversion(
@@ -2706,10 +2713,7 @@ public final class PackCommand implements Listener {
     }
 
     private List<Material> getConfiguredInputMaterials() {
-        ConfigurationSection packSection = plugin.getConfig().getConfigurationSection("pack");
-        if (packSection == null) {
-            return Collections.emptyList();
-        }
+        ConfigurationSection packSection = plugin.getPackRecipes();
 
         List<Material> configuredInputs = new ArrayList<>();
         for (String key : packSection.getKeys(false)) {
@@ -2862,12 +2866,7 @@ public final class PackCommand implements Listener {
     }
 
     private int getPackDepth(final Material material) {
-        ConfigurationSection packSection = plugin.getConfig().getConfigurationSection("pack");
-        if (packSection == null) {
-            return 0;
-        }
-
-        return getPackDepth(material, packSection, new HashSet<>());
+        return getPackDepth(material, plugin.getPackRecipes(), new HashSet<>());
     }
 
     private int getPackDepth(
@@ -2915,23 +2914,33 @@ public final class PackCommand implements Listener {
         return result;
     }
 
-    private record PackRequest(boolean automatic, Inventory targetInventory, boolean includeNearbyPickups, boolean settleInventory) {
+    private record PackRequest(
+            boolean automatic,
+            Inventory targetInventory,
+            boolean includeNearbyPickups,
+            boolean settleInventory,
+            boolean fromCommand
+    ) {
+
+        private static PackRequest command(final Inventory inventory) {
+            return new PackRequest(false, inventory, inventory == null, true, true);
+        }
 
         private static PackRequest manual() {
-            return new PackRequest(false, null, true, true);
+            return new PackRequest(false, null, true, true, false);
         }
 
         private static PackRequest auto() {
-            return new PackRequest(true, null, true, true);
+            return new PackRequest(true, null, true, true, false);
         }
 
         private static PackRequest chest(final Inventory inventory) {
-            return new PackRequest(false, inventory, false, true);
+            return new PackRequest(false, inventory, false, true, false);
         }
 
         private static PackRequest openedChest(final Inventory inventory) {
             // Finish in the confirmed open view's tick instead of mutating an inventory after it closes.
-            return new PackRequest(false, inventory, false, false);
+            return new PackRequest(false, inventory, false, false, false);
         }
 
         private boolean chestTarget() {
@@ -3046,6 +3055,9 @@ public final class PackCommand implements Listener {
             boolean bypassForSmallRecipes,
             int bypassMaxRatioIn
     ) {
+        private boolean qualifiesForSmallRecipeBypass(final int ratioIn) {
+            return bypassForSmallRecipes && ratioIn <= bypassMaxRatioIn;
+        }
     }
 
     private record ExcludeMenuSession(
@@ -3059,6 +3071,7 @@ public final class PackCommand implements Listener {
         private boolean hadValidAttempt;
         private boolean blockedByCraftingRequirement;
         private boolean usedSmallRecipeBypass;
+        private boolean packedRecipeWithoutSmallRecipeBypass;
         private int settleTicksRemaining;
         private final Map<Material, Integer> initialInputTotals = new LinkedHashMap<>();
         private final Map<Material, LinkedHashMap<Material, Integer>> trackedMaterialOrigins = new EnumMap<>(Material.class);

@@ -14,25 +14,28 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.MemoryConfiguration;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.CraftingRecipe;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.Recipe;
 import org.bukkit.inventory.RecipeChoice;
 import org.bukkit.inventory.ShapedRecipe;
-import org.bukkit.inventory.ShapelessRecipe;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.persistence.PersistentDataType;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -44,13 +47,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.Map;
 
-public final class SmartPack extends JavaPlugin {
+public final class SmartPack extends JavaPlugin implements Listener {
 
-    private static final int CURRENT_CONFIG_VERSION = 16;
+    private static final int CURRENT_CONFIG_VERSION = 18;
     private static final int BSTATS_PLUGIN_ID = 31132;
     private static final String DEFAULT_SMART_PACKER_NAME = "Smart Packer";
 
-    private final Set<Material> disabledPackInputs = new HashSet<>();
+    private volatile PackRecipeCatalog packRecipeCatalog = new PackRecipeCatalog(new MemoryConfiguration(), Set.of());
     private final Map<UUID, Set<Material>> excludedPackInputsByPlayer = new HashMap<>();
     private final Map<UUID, Set<Material>> nextRunExcludedPackInputsByPlayer = new HashMap<>();
     private final Map<UUID, Boolean> autoPackEnabledByPlayer = new HashMap<>();
@@ -85,14 +88,20 @@ public final class SmartPack extends JavaPlugin {
         PackCommand commandHandler = new PackCommand(this);
         getLifecycleManager().registerEventHandler(LifecycleEvents.COMMANDS, event ->
                 event.registrar().register(commandHandler.createCommand(),
-                        "Pack configured materials into compact storage forms"));
+                        "Pack materials into compact storage forms"));
         getServer().getPluginManager().registerEvents(commandHandler, this);
+        getServer().getPluginManager().registerEvents(this, this);
 
         refreshSmartPackerRecipe();
         cleanupSmartPackerItemsForOnlinePlayers();
         startMetrics();
 
         getLogger().info("SmartPack enabled.");
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onServerLoad(final ServerLoadEvent event) {
+        reloadPackRecipes();
     }
 
     @Override
@@ -121,7 +130,7 @@ public final class SmartPack extends JavaPlugin {
                 isSmartPackerCooldownModeEnabled()
         )));
         metrics.addCustomChart(new SingleLineChart("configured_pack_recipes", this::countConfiguredPackRecipes));
-        metrics.addCustomChart(new SingleLineChart("disabled_pack_recipes", disabledPackInputs::size));
+        metrics.addCustomChart(new SingleLineChart("disabled_pack_recipes", () -> getDisabledPackInputs().size()));
         metrics.addCustomChart(new SimpleBarChart("auto_pack_triggers", this::getAutoPackTriggerMetric));
     }
 
@@ -212,16 +221,21 @@ public final class SmartPack extends JavaPlugin {
         reloadPersistentExclusionsFromStore();
         reloadPersistentAutoPackPreferencesFromStore();
         refreshSmartPackerRecipe();
+        reloadPackRecipes();
         cleanupSmartPackerItemsForOnlinePlayers();
         Bukkit.getOnlinePlayers().forEach(Player::updateCommands);
     }
 
     public boolean isPackInputDisabled(final Material material) {
-        return disabledPackInputs.contains(material);
+        return material != null && getDisabledPackInputs().contains(material);
     }
 
     public Set<Material> getDisabledPackInputs() {
-        return Collections.unmodifiableSet(disabledPackInputs);
+        return packRecipeCatalog.disabledInputs();
+    }
+
+    public ConfigurationSection getPackRecipes() {
+        return packRecipeCatalog.rules();
     }
 
     public boolean isPackInputExcluded(final UUID playerId, final Material material) {
@@ -672,6 +686,9 @@ public final class SmartPack extends JavaPlugin {
             config.setDefaults(defaultConfig);
             config.options().copyDefaults(true);
 
+            if (existingVersion < 18) {
+                migrateBuiltInPackRecipes(config, defaultConfig);
+            }
             config.set("config-version", CURRENT_CONFIG_VERSION);
             saveConfig();
 
@@ -685,11 +702,50 @@ public final class SmartPack extends JavaPlugin {
         }
     }
 
+    private void migrateBuiltInPackRecipes(final FileConfiguration config, final FileConfiguration defaults)
+            throws IOException {
+        try (InputStream input = getResource("legacy-pack-defaults.yml")) {
+            if (input == null) {
+                throw new IOException("Could not load the previous built-in pack recipes.");
+            }
+            YamlConfiguration legacy = YamlConfiguration.loadConfiguration(
+                    new InputStreamReader(input, StandardCharsets.UTF_8)
+            );
+            if (config.options().getHeader().equals(legacy.options().getHeader())) {
+                config.options().setHeader(defaults.options().getHeader());
+            }
+            if (config.getComments("pack").equals(legacy.getComments("pack"))) {
+                config.setComments("pack", defaults.getComments("pack"));
+            }
+
+            ConfigurationSection customRules = config.getConfigurationSection("pack");
+            ConfigurationSection oldDefaults = legacy.getConfigurationSection("pack");
+            if (customRules == null || oldDefaults == null) {
+                return;
+            }
+            for (String key : oldDefaults.getKeys(false)) {
+                ConfigurationSection rule = customRules.getConfigurationSection(key);
+                if (rule != null && rule.getValues(false).equals(oldDefaults.getConfigurationSection(key).getValues(false))
+                        && !hasPackRuleComments(customRules, key)) {
+                    customRules.set(key, null);
+                }
+            }
+        }
+    }
+
+    private boolean hasPackRuleComments(final ConfigurationSection section, final String key) {
+        for (String path : List.of(key, key + ".output", key + ".ratio_in", key + ".ratio_out")) {
+            if (section.getComments(path).stream().anyMatch(comment -> comment != null && !comment.isBlank())
+                    || section.getInlineComments(path).stream().anyMatch(comment -> comment != null && !comment.isBlank())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void validateConfig() {
-        disabledPackInputs.clear();
         validateActivationMode();
         validateCraftingTableMode();
-        validatePackRecipes();
     }
 
     private void validateActivationMode() {
@@ -723,13 +779,18 @@ public final class SmartPack extends JavaPlugin {
         }
     }
 
-    private void validatePackRecipes() {
+    private void reloadPackRecipes() {
         ConfigurationSection packSection = getConfig().getConfigurationSection("pack");
+        Set<Material> disabledInputs = validatePackRecipes(packSection);
+        packRecipeCatalog = PackRecipeCatalog.load(packSection, disabledInputs, Bukkit.recipeIterator(), getLogger());
+    }
+
+    private Set<Material> validatePackRecipes(final ConfigurationSection packSection) {
         if (packSection == null) {
-            getLogger().warning("Config warning: missing 'pack' section in config.yml");
-            return;
+            return Set.of();
         }
 
+        Set<Material> disabledPackInputs = EnumSet.noneOf(Material.class);
         boolean warnIfNotReversible = getConfig().getBoolean("validation.warn_if_not_reversible", true);
         boolean disableNonReversible = getConfig().getBoolean("validation.disable_non_reversible_recipes", false);
 
@@ -792,6 +853,7 @@ public final class SmartPack extends JavaPlugin {
             getLogger().warning("Disabled " + disabledPackInputs.size()
                     + " non-reversible pack recipe(s): " + disabledPackInputs);
         }
+        return disabledPackInputs;
     }
 
     private boolean isRecipeReversible(
@@ -891,65 +953,17 @@ public final class SmartPack extends JavaPlugin {
             final int sourceCount,
             final int resultCount
     ) {
-        if (!(recipe instanceof CraftingRecipe craftingRecipe)) {
+        List<RecipeChoice> choices = PackRecipeCatalog.craftingIngredients(recipe);
+        if (choices.size() != sourceCount) {
             return false;
         }
 
-        ItemStack recipeResult = craftingRecipe.getResult();
+        ItemStack recipeResult = recipe.getResult();
         if (recipeResult.getType() != result || recipeResult.getAmount() != resultCount) {
             return false;
         }
 
-        if (craftingRecipe instanceof ShapedRecipe shapedRecipe) {
-            return matchesShapedSingleMaterial(shapedRecipe, source, sourceCount);
-        }
-
-        if (craftingRecipe instanceof ShapelessRecipe shapelessRecipe) {
-            return matchesShapelessSingleMaterial(shapelessRecipe, source, sourceCount);
-        }
-
-        return false;
-    }
-
-    private boolean matchesShapedSingleMaterial(
-            final ShapedRecipe recipe,
-            final Material source,
-            final int expectedCount
-    ) {
-        int count = 0;
-
-        for (RecipeChoice choice : recipe.getChoiceMap().values()) {
-            if (choice == null) {
-                continue;
-            }
-
-            if (!matchesSingleMaterialChoice(choice, source)) {
-                return false;
-            }
-
-            count++;
-        }
-
-        return count == expectedCount;
-    }
-
-    private boolean matchesShapelessSingleMaterial(
-            final ShapelessRecipe recipe,
-            final Material source,
-            final int expectedCount
-    ) {
-        List<RecipeChoice> choices = recipe.getChoiceList();
-        if (choices.size() != expectedCount) {
-            return false;
-        }
-
-        for (RecipeChoice choice : choices) {
-            if (choice == null || !matchesSingleMaterialChoice(choice, source)) {
-                return false;
-            }
-        }
-
-        return true;
+        return choices.stream().allMatch(choice -> matchesSingleMaterialChoice(choice, source));
     }
 
     private boolean matchesSingleMaterialChoice(final RecipeChoice choice, final Material source) {

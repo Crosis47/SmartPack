@@ -9,7 +9,6 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryAction;
@@ -20,7 +19,9 @@ import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 
+import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -63,12 +64,16 @@ final class ExclusionMenuProbe {
                 });
     }
 
-    void run() throws ReflectiveOperationException {
-        ConfigurationSection originalPack = plugin.getConfig().getConfigurationSection("pack");
+    void run() throws ReflectiveOperationException, IOException {
+        var configFile = plugin.getDataFolder().toPath().resolve("config.yml");
+        String originalConfig = Files.readString(configFile);
         try {
             plugin.replacePackInputExcludedPersistent(playerId, Set.of());
             plugin.replacePackInputExcludedNextRun(playerId, Set.of());
             configurePagination();
+            plugin.getConfig().set("validation.warn_if_not_reversible", false);
+            plugin.saveConfig();
+            plugin.reloadPluginConfig();
             checkJavaMenu();
             // Inject only the client classification; all rendering/click/storage paths stay real.
             var constructor = PackCommand.class.getDeclaredConstructor(SmartPack.class, Predicate.class);
@@ -108,8 +113,6 @@ final class ExclusionMenuProbe {
             require(messages.size() == beforeApply + 2, "Apply followed by close does not duplicate messages");
             plugin.reloadPluginConfig();
             require(plugin.isPackInputExcluded(playerId, material), "left-click permanent exclusion survives Apply and SQLite reload");
-            configurePagination();
-
             open();
             require(findControl("Edit Mode: Next Run Only") >= 0, "reopened menu starts in Next Run Only mode");
             int slot = findMaterial(material);
@@ -122,8 +125,6 @@ final class ExclusionMenuProbe {
             close();
             plugin.reloadPluginConfig();
             require(plugin.isPackInputExcluded(playerId, material), "Cancel restores permanent exclusions in memory and SQLite");
-            configurePagination();
-
             open();
             slot = findMaterial(material);
             control("Edit Mode: Next Run Only");
@@ -135,8 +136,6 @@ final class ExclusionMenuProbe {
                     "closing the menu reports the final applied removal");
             plugin.reloadPluginConfig();
             require(!plugin.isPackInputExcluded(playerId, material), "closing menu saves removal of permanent exclusion");
-            configurePagination();
-
             open();
             slot = findMaterial(material);
             click(slot, ClickType.RIGHT);
@@ -179,7 +178,8 @@ final class ExclusionMenuProbe {
             if (view != null) {
                 close();
             }
-            plugin.getConfig().set("pack", originalPack);
+            Files.writeString(configFile, originalConfig);
+            plugin.reloadPluginConfig();
         }
     }
 
@@ -209,10 +209,15 @@ final class ExclusionMenuProbe {
     }
 
     private void configurePagination() {
-        // Enough entries to exercise pagination, without persisting this test configuration.
+        // Enough entries to exercise pagination, including after config reloads.
         plugin.getConfig().set("pack", null);
         Arrays.stream(Material.values()).filter(material -> material.isItem() && !material.isAir()).limit(46)
-                .forEach(material -> plugin.getConfig().set("pack." + material.name() + ".output", "STONE"));
+                .forEach(material -> {
+                    String path = "pack." + material.name();
+                    plugin.getConfig().set(path + ".output", "STONE");
+                    plugin.getConfig().set(path + ".ratio_in", 2);
+                    plugin.getConfig().set(path + ".ratio_out", 1);
+                });
     }
 
     private void open() {

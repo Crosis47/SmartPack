@@ -14,7 +14,7 @@
   <img src="docs/branding/smartpack-features.png" alt="SmartPack feature summary" width="900">
 </p>
 
-SmartPack packs configured inventory materials into compact storage forms, such as nuggets to ingots, ingots to blocks, redstone to redstone blocks, and other server-configured recipes. It is built for survival servers that want quick inventory cleanup with sensible safety checks.
+SmartPack packs inventory materials into compact storage forms, such as nuggets to ingots, ingots to blocks, and redstone to redstone blocks. It discovers reversible compression recipes from the server and supports custom conversions in `config.yml`.
 
 ## Highlights
 
@@ -25,7 +25,7 @@ SmartPack packs configured inventory materials into compact storage forms, such 
 - Per-player material exclusions through `/pack exclude`.
 - Bedrock SmartPacker actions and exclusion controls for servers using Geyser.
 - Configurable crafting-table requirements.
-- Reversible-recipe warnings and optional strict disabling.
+- Automatic discovery of reversible compression recipes, with optional validation for custom recipes.
 - Inventory-full feedback with extra-slot estimates.
 
 ## Requirements
@@ -58,7 +58,7 @@ Floodgate on the Paper backend and configure
 
 | Command | What it does | Permission |
 | --- | --- | --- |
-| `/pack` | Pack configured inventory materials | `smartpack.use` |
+| `/pack` | Pack eligible inventory materials | `smartpack.use` |
 | `/pack chest` | Pack the chest you are looking at in command mode | `smartpack.chest` |
 | `/pack exclude` | Choose materials to skip | `smartpack.use` |
 | `/pack auto` | Toggle automatic packing in command mode | `smartpack.auto` |
@@ -67,6 +67,29 @@ Floodgate on the Paper backend and configure
 All `/pack` subcommands require `smartpack.use`. Type `/pack` followed by a
 space to see the subcommands available to you. On Bedrock, command suggestions
 must be enabled in Geyser.
+
+To make remote packing audible, set `activation.noise_without_crafting_table`
+to `true` in `config.yml` and run `/pack reload`. A successful `/pack` or
+`/pack chest` plays a smithing table sound at the player and emits a vibration that
+nearby sculk sensors can detect. A placed crafting table within
+`requirements.crafting_table_range` (5 blocks by default) keeps the command quiet.
+Recipes that qualify for `requirements.bypass_crafting_table_for_small_recipes`
+are also quiet. A run that also packs a recipe above the bypass limit can still
+make noise.
+
+### Packing recipes
+
+At startup and on `/pack reload`, SmartPack looks for loaded, single-material
+crafting recipes that reduce item count and have a matching unpacking recipe
+with the exact reverse quantities. This includes eligible datapack recipes.
+The packing command runs the compression direction. Unpacking uses the
+server's crafting recipe.
+
+Use `pack:` in `config.yml` to add custom conversions or select a conversion
+for an input with multiple matches. Entries there take precedence over discovery.
+On upgrade, SmartPack removes old bundled entries with their original values and
+keeps customized entries. Run `/pack reload` after changing loaded recipes or
+editing `pack:`.
 
 ### SmartPacker on Java and Bedrock
 

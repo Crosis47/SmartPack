@@ -28,8 +28,11 @@ public final class CompatibilityProbe extends JavaPlugin {
 
     @Override
     public void onEnable() {
+        PackRecipeProbe recipes = new PackRecipeProbe(this);
+        recipes.registerRecipes();
         Bukkit.getScheduler().runTask(this, () -> {
             try {
+                recipes.run((SmartPack) Bukkit.getPluginManager().getPlugin("SmartPack"));
                 checkCompatibility();
                 new SmartPackerProbe(this, (SmartPack) Bukkit.getPluginManager().getPlugin("SmartPack")).run(this::finish);
             } catch (Throwable failure) {

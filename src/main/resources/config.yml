@@ -2,19 +2,18 @@
 #  SMARTPACK CONFIGURATION
 # ============================================================================
 #
-# SmartPack converts configured inventory materials into compact forms.
+# SmartPack converts inventory materials into compact forms.
 #
 # Example:
 #   9 IRON_INGOT -> 1 IRON_BLOCK
 #
-# Only recipes listed under the pack section are allowed. The bundled defaults
-# focus on reversible vanilla compression recipes, meaning the output can be
-# crafted back into the input.
+# Reversible compression recipes are discovered from the server. The pack
+# section is for custom additions and overrides.
 #
 # ============================================================================
 
 # Internal config format marker. Do not edit by hand.
-config-version: 16
+config-version: 18
 
 
 # ============================================================================
@@ -29,6 +28,15 @@ activation:
   # Java: right-click it in inventory. Bedrock: hold and use on a block for actions.
   #
   mode: COMMAND
+
+  # Simulates the risk of placing a crafting table before using it. The noise
+  # can give away a player's position when they pack without a nearby table.
+  #
+  # Play a smithing table sound and emit a sculk vibration on successful /pack or
+  # /pack chest use with no placed table within requirements.crafting_table_range.
+  # Recipes that qualify for the small-recipe bypass are quiet.
+  # Applies to commands only, including /pack when allowed in Smart Packer mode.
+  noise_without_crafting_table: false
 
   smart_packer_item:
     # If true, players may also use /pack while carrying a Smart Packer.
@@ -61,7 +69,7 @@ activation:
 #  SECTION 02: MANUAL REQUIREMENTS
 # ============================================================================
 requirements:
-  # These settings only apply when activation.mode is COMMAND.
+  # Crafting-table requirements only apply when activation.mode is COMMAND.
   #
   # Options:
   #   DISABLED            - No crafting table required
@@ -70,10 +78,10 @@ requirements:
   #   INVENTORY_OR_NEARBY - Either condition is valid
   crafting_table_mode: NEARBY_ONLY
 
-  # Search radius for nearby crafting tables.
+  # Search radius for nearby crafting tables, also used by command noise.
   crafting_table_range: 5
 
-  # If true, small recipes can ignore the crafting-table requirement.
+  # If true, small recipes bypass the crafting-table requirement and command noise.
   # This is useful for custom recipes that fit in the 2x2 player grid.
   bypass_crafting_table_for_small_recipes: true
 
@@ -258,11 +266,11 @@ message:
 #  SECTION 07: VALIDATION
 # ============================================================================
 validation:
-  # Log a startup/reload warning when a configured recipe does not appear
+  # Log a startup/reload warning when a custom recipe does not appear
   # reversible using the server's currently loaded crafting recipes.
   warn_if_not_reversible: true
 
-  # If true, non-reversible recipes are ignored at runtime.
+  # If true, non-reversible custom recipes are ignored at runtime.
   disable_non_reversible_recipes: false
 
 
@@ -279,117 +287,18 @@ inventory_full:
 
 
 # ============================================================================
-#  SECTION 09: PACK RECIPES
+#  SECTION 09: CUSTOM PACK RECIPES
 # ============================================================================
 #
-# Ordered alphabetically by input material family.
-# Tiered chains keep lower-tier inputs first so nuggets -> ingots -> blocks
-# can continue in the same pass.
+# SmartPack discovers single-material compression recipes with a matching
+# unpacking recipe at startup and on /pack reload.
+# Add entries below to extend the list or override a discovered input.
 #
-# Recipe format:
-#
+# Example:
+# pack:
 #   INPUT_MATERIAL:
 #     output: OUTPUT_MATERIAL
 #     ratio_in: 9
 #     ratio_out: 1
 #
-pack:
-  BONE_MEAL:
-    output: BONE_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  COAL:
-    output: COAL_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  COPPER_NUGGET:
-    output: COPPER_INGOT
-    ratio_in: 9
-    ratio_out: 1
-
-  COPPER_INGOT:
-    output: COPPER_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  DIAMOND:
-    output: DIAMOND_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  DRIED_KELP:
-    output: DRIED_KELP_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  EMERALD:
-    output: EMERALD_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  GOLD_NUGGET:
-    output: GOLD_INGOT
-    ratio_in: 9
-    ratio_out: 1
-
-  GOLD_INGOT:
-    output: GOLD_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  IRON_NUGGET:
-    output: IRON_INGOT
-    ratio_in: 9
-    ratio_out: 1
-
-  IRON_INGOT:
-    output: IRON_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  LAPIS_LAZULI:
-    output: LAPIS_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  NETHERITE_INGOT:
-    output: NETHERITE_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  RAW_COPPER:
-    output: RAW_COPPER_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  RAW_GOLD:
-    output: RAW_GOLD_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  RAW_IRON:
-    output: RAW_IRON_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  REDSTONE:
-    output: REDSTONE_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  RESIN_CLUMP:
-    output: RESIN_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  SLIME_BALL:
-    output: SLIME_BLOCK
-    ratio_in: 9
-    ratio_out: 1
-
-  WHEAT:
-    output: HAY_BLOCK
-    ratio_in: 9
-    ratio_out: 1
+pack: {}
