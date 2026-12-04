@@ -13,7 +13,7 @@
 # ============================================================================
 
 # Internal config format marker. Do not edit by hand.
-config-version: 18
+config-version: 22
 
 
 # ============================================================================
@@ -77,6 +77,13 @@ requirements:
   #   NEARBY_ONLY         - Must be within range of a placed crafting table
   #   INVENTORY_OR_NEARBY - Either condition is valid
   crafting_table_mode: NEARBY_ONLY
+
+  # Count crafting tables inside carried bundles in INVENTORY_ONLY and INVENTORY_OR_NEARBY.
+  crafting_table_check_bundles: false
+
+  # Count crafting tables inside carried shulker boxes in those same modes.
+  # To count a table in a bundle inside a shulker box, enable both settings.
+  crafting_table_check_shulker_boxes: false
 
   # Search radius for nearby crafting tables, also used by command noise.
   crafting_table_range: 5
@@ -210,6 +217,14 @@ message:
 
   info:
     more_available_at_crafting_table: "§7More materials can be packed at a crafting table."
+    crafting_table_inventory_loose: "§7Keep the crafting table loose in your inventory."
+    crafting_table_inventory_bundles: "§7A loose crafting table or one inside a carried bundle counts."
+    crafting_table_inventory_shulker_boxes: "§7A loose crafting table or one inside a carried shulker box counts."
+    crafting_table_inventory_bundles_and_shulker_boxes: "§7A loose crafting table or one inside a carried bundle or shulker box counts."
+    crafting_table_in_ineligible_bundle: "§eYour crafting table is inside a bundle. Take it out and keep it loose in your inventory to pack these materials."
+    crafting_table_in_ineligible_bundle_shulker_box_allowed: "§eYour crafting table is inside a bundle. Take it out and carry it loose or in a shulker box."
+    crafting_table_in_ineligible_shulker_box: "§eYour crafting table is inside a shulker box. Take it out and keep it loose in your inventory to pack these materials."
+    crafting_table_in_ineligible_shulker_box_bundle_allowed: "§eYour crafting table is inside a shulker box. Take it out and carry it loose or in a bundle."
     auto_pack_enabled: "§aAuto-pack enabled."
     auto_pack_disabled: "§eAuto-pack disabled."
     auto_pack_unavailable: "§cAuto-pack is disabled on this server."

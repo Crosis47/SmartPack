@@ -68,6 +68,14 @@ All `/pack` subcommands require `smartpack.use`. Type `/pack` followed by a
 space to see the subcommands available to you. On Bedrock, command suggestions
 must be enabled in Geyser.
 
+For `INVENTORY_ONLY` and `INVENTORY_OR_NEARBY`, use
+`requirements.crafting_table_check_bundles` and
+`requirements.crafting_table_check_shulker_boxes` in `config.yml` to count
+crafting tables inside carried containers. Both settings default to `false`.
+A table inside a bundle inside a shulker box requires both settings. An enabled
+legacy `requirements.crafting_table_check_containers` setting carries over to
+bundles. Run `/pack reload` to apply config changes.
+
 To make remote packing audible, set `activation.noise_without_crafting_table`
 to `true` in `config.yml` and run `/pack reload`. A successful `/pack` or
 `/pack chest` plays a smithing table sound at the player and emits a vibration that

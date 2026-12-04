@@ -21,12 +21,14 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.SoundCategory;
+import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.block.Block;
 import org.bukkit.block.Chest;
 import org.bukkit.block.DoubleChest;
+import org.bukkit.block.ShulkerBox;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Item;
@@ -50,10 +52,13 @@ import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import org.bukkit.inventory.meta.BundleMeta;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.util.RayTraceResult;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -975,6 +980,7 @@ public final class PackCommand implements Listener {
 
                 if (execution.blockedByCraftingRequirement) {
                     player.sendMessage(buildCraftingRequirementFailureMessage(craftingState));
+                    sendCraftingTableInventoryHint(player, craftingState);
                     sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
                     return;
                 }
@@ -1014,6 +1020,7 @@ public final class PackCommand implements Listener {
                         "More materials can be packed at a crafting table."
                 );
                 player.sendMessage(hint);
+                sendCraftingTableInventoryHint(player, craftingState);
             }
 
             if (finalResult.totalAdditionalSlotsNeeded() > 0) {
@@ -1318,16 +1325,63 @@ public final class PackCommand implements Listener {
     }
 
     private boolean hasCraftingTableInInventory(final PlayerInventory inventory) {
-        for (ItemStack item : inventory.getStorageContents()) {
-            if (item == null || item.getType() == Material.AIR) {
-                continue;
-            }
+        return findCraftingTable(inventory, getCraftingTableContainers(), false) != null;
+    }
 
-            if (item.getType() == Material.CRAFTING_TABLE) {
-                return true;
+    private CraftingTableContainers getCraftingTableContainers() {
+        var config = plugin.getConfig();
+        return new CraftingTableContainers(
+                config.getBoolean("requirements.crafting_table_check_bundles", false),
+                config.getBoolean("requirements.crafting_table_check_shulker_boxes", false)
+        );
+    }
+
+    private CraftingTableLocation findCraftingTable(
+            final PlayerInventory inventory, final CraftingTableContainers containers, final boolean inspectIneligible
+    ) {
+        for (ItemStack item : inventory.getStorageContents()) {
+            CraftingTableLocation location = findCraftingTable(item, containers, inspectIneligible);
+            if (location != null) {
+                return location;
             }
         }
-        return false;
+        return null;
+    }
+
+    private CraftingTableLocation findCraftingTable(
+            final ItemStack item, final CraftingTableContainers containers, final boolean inspectIneligible
+    ) {
+        if (item == null || item.isEmpty()) {
+            return null;
+        }
+
+        Material type = item.getType();
+        if (type == Material.CRAFTING_TABLE) {
+            return CraftingTableLocation.ELIGIBLE;
+        }
+
+        Iterable<ItemStack> contents;
+        CraftingTableLocation blockedBy;
+        if ((containers.bundles() || inspectIneligible) && Tag.ITEMS_BUNDLES.isTagged(type)
+                && item.getItemMeta() instanceof BundleMeta bundle) {
+            contents = bundle.getItems();
+            blockedBy = containers.bundles() ? null : CraftingTableLocation.INELIGIBLE_BUNDLE;
+        } else if ((containers.shulkerBoxes() || inspectIneligible) && Tag.ITEMS_SHULKER_BOXES.isTagged(type)
+                && item.getItemMeta() instanceof BlockStateMeta shulker && shulker.hasBlockState()
+                && shulker.getBlockState() instanceof ShulkerBox box) {
+            contents = Arrays.asList(box.getSnapshotInventory().getStorageContents());
+            blockedBy = containers.shulkerBoxes() ? null : CraftingTableLocation.INELIGIBLE_SHULKER_BOX;
+        } else {
+            return null;
+        }
+
+        for (ItemStack content : contents) {
+            CraftingTableLocation location = findCraftingTable(content, containers, inspectIneligible);
+            if (location != null) {
+                return blockedBy == null ? location : blockedBy;
+            }
+        }
+        return null;
     }
 
     private boolean isNearCraftingTable(final Player player, final int range) {
@@ -1420,6 +1474,43 @@ public final class PackCommand implements Listener {
                     "You need a crafting table to use this command. Put one in your inventory or stand within [range] blocks of one."
             ).replace("[range]", String.valueOf(craftingState.range()));
         };
+    }
+
+    private void sendCraftingTableInventoryHint(final Player player, final CraftingRequirementState craftingState) {
+        if (!usesInventoryCraftingTableRequirement(craftingState.mode())
+                || craftingState.hasInventoryTable() || craftingState.hasNearbyTable()) {
+            return;
+        }
+
+        CraftingTableContainers containers = getCraftingTableContainers();
+        CraftingTableLocation location = findCraftingTable(player.getInventory(), containers, true);
+        String hint;
+        if (location == CraftingTableLocation.INELIGIBLE_BUNDLE) {
+            hint = containers.shulkerBoxes()
+                    ? getMessage("message.info.crafting_table_in_ineligible_bundle_shulker_box_allowed",
+                            "§eYour crafting table is inside a bundle. Take it out and carry it loose or in a shulker box.")
+                    : getMessage("message.info.crafting_table_in_ineligible_bundle",
+                            "§eYour crafting table is inside a bundle. Take it out and keep it loose in your inventory to pack these materials.");
+        } else if (location == CraftingTableLocation.INELIGIBLE_SHULKER_BOX) {
+            hint = containers.bundles()
+                    ? getMessage("message.info.crafting_table_in_ineligible_shulker_box_bundle_allowed",
+                            "§eYour crafting table is inside a shulker box. Take it out and carry it loose or in a bundle.")
+                    : getMessage("message.info.crafting_table_in_ineligible_shulker_box",
+                            "§eYour crafting table is inside a shulker box. Take it out and keep it loose in your inventory to pack these materials.");
+        } else if (containers.bundles() && containers.shulkerBoxes()) {
+            hint = getMessage("message.info.crafting_table_inventory_bundles_and_shulker_boxes",
+                    "§7A loose crafting table or one inside a carried bundle or shulker box counts.");
+        } else if (containers.bundles()) {
+            hint = getMessage("message.info.crafting_table_inventory_bundles",
+                    "§7A loose crafting table or one inside a carried bundle counts.");
+        } else if (containers.shulkerBoxes()) {
+            hint = getMessage("message.info.crafting_table_inventory_shulker_boxes",
+                    "§7A loose crafting table or one inside a carried shulker box counts.");
+        } else {
+            hint = getMessage("message.info.crafting_table_inventory_loose",
+                    "§7Keep the crafting table loose in your inventory.");
+        }
+        player.sendMessage(hint);
     }
 
     private PackResult pack(
@@ -3043,6 +3134,15 @@ public final class PackCommand implements Listener {
     }
 
     private record PackRule(Material input, Material output, int ratioIn, int ratioOut) {
+    }
+
+    private record CraftingTableContainers(boolean bundles, boolean shulkerBoxes) {
+    }
+
+    private enum CraftingTableLocation {
+        ELIGIBLE,
+        INELIGIBLE_BUNDLE,
+        INELIGIBLE_SHULKER_BOX
     }
 
     private record CraftingRequirementState(

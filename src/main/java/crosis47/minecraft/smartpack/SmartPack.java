@@ -49,7 +49,7 @@ import java.util.Map;
 
 public final class SmartPack extends JavaPlugin implements Listener {
 
-    private static final int CURRENT_CONFIG_VERSION = 18;
+    private static final int CURRENT_CONFIG_VERSION = 22;
     private static final int BSTATS_PLUGIN_ID = 31132;
     private static final String DEFAULT_SMART_PACKER_NAME = "Smart Packer";
 
@@ -689,6 +689,8 @@ public final class SmartPack extends JavaPlugin implements Listener {
             if (existingVersion < 18) {
                 migrateBuiltInPackRecipes(config, defaultConfig);
             }
+
+            updateCraftingTableContainerSettings(config, defaultConfig);
             config.set("config-version", CURRENT_CONFIG_VERSION);
             saveConfig();
 
@@ -700,6 +702,22 @@ public final class SmartPack extends JavaPlugin implements Listener {
             getLogger().severe("Failed to update config.yml: " + ex.getMessage());
             ex.printStackTrace();
         }
+    }
+
+    private void updateCraftingTableContainerSettings(final FileConfiguration config, final FileConfiguration defaults) {
+        String legacyPath = "requirements.crafting_table_check_containers";
+        String bundlesPath = "requirements.crafting_table_check_bundles";
+        String shulkerBoxesPath = "requirements.crafting_table_check_shulker_boxes";
+
+        if (!config.contains(bundlesPath, true)) {
+            config.set(bundlesPath, config.getBoolean(legacyPath, defaults.getBoolean(bundlesPath)));
+            config.setComments(bundlesPath, defaults.getComments(bundlesPath));
+        }
+        if (!config.contains(shulkerBoxesPath, true)) {
+            config.set(shulkerBoxesPath, defaults.getBoolean(shulkerBoxesPath));
+            config.setComments(shulkerBoxesPath, defaults.getComments(shulkerBoxesPath));
+        }
+        config.set(legacyPath, null);
     }
 
     private void migrateBuiltInPackRecipes(final FileConfiguration config, final FileConfiguration defaults)
