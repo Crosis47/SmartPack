@@ -1,6 +1,7 @@
 package crosis47.minecraft.smartpack;
 
 import crosis47.minecraft.smartpack.commands.PackCommand;
+import crosis47.minecraft.smartpack.requirements.CraftingTableMode;
 import io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents;
 import crosis47.minecraft.smartpack.storage.PlayerExclusionStore;
 import net.kyori.adventure.text.Component;
@@ -14,6 +15,7 @@ import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.MemoryConfiguration;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
@@ -23,8 +25,6 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.inventory.Recipe;
-import org.bukkit.inventory.RecipeChoice;
 import org.bukkit.inventory.ShapedRecipe;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -33,19 +33,26 @@ import org.bukkit.persistence.PersistentDataType;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.Map;
+import java.util.logging.Level;
 
 public final class SmartPack extends JavaPlugin implements Listener {
 
@@ -53,7 +60,8 @@ public final class SmartPack extends JavaPlugin implements Listener {
     private static final int BSTATS_PLUGIN_ID = 31132;
     private static final String DEFAULT_SMART_PACKER_NAME = "Smart Packer";
 
-    private volatile PackRecipeCatalog packRecipeCatalog = new PackRecipeCatalog(new MemoryConfiguration(), Set.of());
+    private volatile FileConfiguration activeConfig;
+    private volatile PackRecipeCatalog packRecipeCatalog = new PackRecipeCatalog(new MemoryConfiguration(), List.of(), Set.of());
     private final Map<UUID, Set<Material>> excludedPackInputsByPlayer = new HashMap<>();
     private final Map<UUID, Set<Material>> nextRunExcludedPackInputsByPlayer = new HashMap<>();
     private final Map<UUID, Boolean> autoPackEnabledByPlayer = new HashMap<>();
@@ -67,20 +75,26 @@ public final class SmartPack extends JavaPlugin implements Listener {
         smartPackerRecipeKey = new NamespacedKey(this, "smart_packer");
         smartPackerItemKey = new NamespacedKey(this, "smart_packer_item");
 
-        saveDefaultConfig();
-        updateConfigIfNeeded();
-        validateConfig();
+        LoadedConfig loaded = loadPluginConfig(true);
+        if (loaded == null) {
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+        activeConfig = loaded.config();
         try {
             playerExclusionStore = new PlayerExclusionStore(
                     this,
                     new File(getDataFolder(), "player-exclusions.db")
             );
             playerExclusionStore.initialize();
-            reloadPersistentExclusionsFromStore();
-            reloadPersistentAutoPackPreferencesFromStore();
+            Map<UUID, Set<Material>> storedExclusions = playerExclusionStore.loadPersistentExclusions();
+            Map<UUID, Boolean> storedPreferences = playerExclusionStore.loadAutoPackPreferences();
+            excludedPackInputsByPlayer.clear();
+            excludedPackInputsByPlayer.putAll(storedExclusions);
+            autoPackEnabledByPlayer.clear();
+            autoPackEnabledByPlayer.putAll(storedPreferences);
         } catch (Exception ex) {
-            getLogger().severe("Failed to initialize SQLite player exclusion storage: " + ex.getMessage());
-            ex.printStackTrace();
+            getLogger().log(Level.SEVERE, "Failed to load SQLite player settings at startup.", ex);
             getServer().getPluginManager().disablePlugin(this);
             return;
         }
@@ -92,7 +106,7 @@ public final class SmartPack extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(commandHandler, this);
         getServer().getPluginManager().registerEvents(this, this);
 
-        refreshSmartPackerRecipe();
+        refreshSmartPackerRecipe(loaded.smartPackerRecipe());
         cleanupSmartPackerItemsForOnlinePlayers();
         startMetrics();
 
@@ -106,9 +120,12 @@ public final class SmartPack extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
-        unregisterSmartPackerRecipe();
-        if (playerExclusionStore != null) {
-            playerExclusionStore.shutdown();
+        try {
+            unregisterSmartPackerRecipe();
+        } finally {
+            if (playerExclusionStore != null) {
+                playerExclusionStore.shutdown();
+            }
         }
         getLogger().info("SmartPack disabled.");
     }
@@ -214,16 +231,36 @@ public final class SmartPack extends JavaPlugin implements Listener {
         return value ? "ENABLED" : "DISABLED";
     }
 
+    @Override
+    public FileConfiguration getConfig() {
+        FileConfiguration config = activeConfig;
+        if (config == null) {
+            throw new IllegalStateException("SmartPack has no valid configuration loaded.");
+        }
+        return config;
+    }
+
+    @Override
+    public void reloadConfig() {
+        reloadPluginConfig();
+    }
+
     public void reloadPluginConfig() {
-        reloadConfig();
-        updateConfigIfNeeded();
-        validateConfig();
-        reloadPersistentExclusionsFromStore();
-        reloadPersistentAutoPackPreferencesFromStore();
-        refreshSmartPackerRecipe();
-        reloadPackRecipes();
+        tryReloadPluginConfig();
+    }
+
+    public boolean tryReloadPluginConfig() {
+        LoadedConfig loaded = loadPluginConfig(false);
+        if (loaded == null) {
+            return false;
+        }
+        activeConfig = loaded.config();
+        // Player settings stay authoritative in memory, including writes still waiting for SQLite.
+        refreshSmartPackerRecipe(loaded.smartPackerRecipe());
+        packRecipeCatalog = loaded.catalog();
         cleanupSmartPackerItemsForOnlinePlayers();
         Bukkit.getOnlinePlayers().forEach(Player::updateCommands);
+        return true;
     }
 
     public boolean isPackInputDisabled(final Material material) {
@@ -234,8 +271,13 @@ public final class SmartPack extends JavaPlugin implements Listener {
         return packRecipeCatalog.disabledInputs();
     }
 
+    /** Returns the effective recipes in configuration form. Edit the pack section of getConfig() to change rules. */
     public ConfigurationSection getPackRecipes() {
         return packRecipeCatalog.rules();
+    }
+
+    public List<PackRule> getEffectivePackRules() {
+        return packRecipeCatalog.effectiveRules();
     }
 
     public boolean isPackInputExcluded(final UUID playerId, final Material material) {
@@ -396,6 +438,11 @@ public final class SmartPack extends JavaPlugin implements Listener {
         nextRunExcludedPackInputsByPlayer.remove(playerId);
     }
 
+    public Set<Material> consumePackInputsExcludedNextRun(final UUID playerId) {
+        Set<Material> queued = nextRunExcludedPackInputsByPlayer.remove(playerId);
+        return queued == null ? Set.of() : queued;
+    }
+
     public boolean replacePackInputExcludedPersistent(
             final UUID playerId,
             final Set<Material> materials
@@ -431,38 +478,6 @@ public final class SmartPack extends JavaPlugin implements Listener {
         }
     }
 
-    private void reloadPersistentExclusionsFromStore() {
-        excludedPackInputsByPlayer.clear();
-
-        if (playerExclusionStore == null) {
-            return;
-        }
-
-        try {
-            playerExclusionStore.flushPendingWrites();
-            excludedPackInputsByPlayer.putAll(playerExclusionStore.loadPersistentExclusions());
-        } catch (Exception ex) {
-            getLogger().severe("Failed to load persistent SQLite exclusions: " + ex.getMessage());
-            ex.printStackTrace();
-        }
-    }
-
-    private void reloadPersistentAutoPackPreferencesFromStore() {
-        autoPackEnabledByPlayer.clear();
-
-        if (playerExclusionStore == null) {
-            return;
-        }
-
-        try {
-            playerExclusionStore.flushPendingWrites();
-            autoPackEnabledByPlayer.putAll(playerExclusionStore.loadAutoPackPreferences());
-        } catch (Exception ex) {
-            getLogger().severe("Failed to load persistent auto-pack preferences: " + ex.getMessage());
-            ex.printStackTrace();
-        }
-    }
-
     private Set<Material> copyMaterialSet(final Set<Material> materials) {
         if (materials == null || materials.isEmpty()) {
             return EnumSet.noneOf(Material.class);
@@ -487,7 +502,11 @@ public final class SmartPack extends JavaPlugin implements Listener {
     }
 
     public ActivationMode getActivationMode() {
-        String rawMode = getConfig().getString("activation.mode", "COMMAND");
+        return getActivationMode(getConfig());
+    }
+
+    private ActivationMode getActivationMode(final FileConfiguration config) {
+        String rawMode = config.getString("activation.mode", "COMMAND");
         ActivationMode mode = ActivationMode.fromString(rawMode);
         if (mode == null) {
             return ActivationMode.COMMAND;
@@ -505,8 +524,12 @@ public final class SmartPack extends JavaPlugin implements Listener {
     }
 
     public boolean isSmartPackerCooldownModeEnabled() {
-        return isSmartPackerItemModeEnabled()
-                && getConfig().getBoolean("activation.smart_packer_item.cooldown.enabled", false);
+        return isSmartPackerCooldownModeEnabled(getConfig());
+    }
+
+    private boolean isSmartPackerCooldownModeEnabled(final FileConfiguration config) {
+        return getActivationMode(config) == ActivationMode.SMART_PACKER_ITEM
+                && config.getBoolean("activation.smart_packer_item.cooldown.enabled", false);
     }
 
     public int getSmartPackerCooldownSeconds() {
@@ -518,8 +541,12 @@ public final class SmartPack extends JavaPlugin implements Listener {
     }
 
     public ItemStack createSmartPackerItem() {
+        return createSmartPackerItem(getConfig());
+    }
+
+    private ItemStack createSmartPackerItem(final FileConfiguration config) {
         ItemStack item = new ItemStack(Material.CRAFTING_TABLE);
-        updateSmartPackerItemLore(item, 0L);
+        updateSmartPackerItemLore(item, 0L, false, config.getBoolean("auto_pack.default_enabled", false), config);
         return item;
     }
 
@@ -537,6 +564,13 @@ public final class SmartPack extends JavaPlugin implements Listener {
     public boolean updateSmartPackerItemLore(
             final ItemStack item, final long remainingCooldownTicks, final boolean bedrock, final boolean autoPackEnabled
     ) {
+        return updateSmartPackerItemLore(item, remainingCooldownTicks, bedrock, autoPackEnabled, getConfig());
+    }
+
+    private boolean updateSmartPackerItemLore(
+            final ItemStack item, final long remainingCooldownTicks, final boolean bedrock,
+            final boolean autoPackEnabled, final FileConfiguration config
+    ) {
         if (item == null || item.getType() != Material.CRAFTING_TABLE) {
             return false;
         }
@@ -546,8 +580,8 @@ public final class SmartPack extends JavaPlugin implements Listener {
             return false;
         }
 
-        meta.displayName(Component.text(DEFAULT_SMART_PACKER_NAME, NamedTextColor.AQUA)
-                .decoration(TextDecoration.ITALIC, false));
+        Component name = Component.text(DEFAULT_SMART_PACKER_NAME, NamedTextColor.AQUA)
+                .decoration(TextDecoration.ITALIC, false);
 
         List<Component> lore = new ArrayList<>();
         lore.add(Component.text(bedrock ? "Hold and use on a block to open actions." : "Right-click to pack now.", NamedTextColor.GRAY)
@@ -555,9 +589,9 @@ public final class SmartPack extends JavaPlugin implements Listener {
         lore.add(Component.text(bedrock ? "Choose Pack Chest, then use on the chest." : "Open a chest to pack that chest instead.", NamedTextColor.GRAY)
                 .decoration(TextDecoration.ITALIC, false));
 
-        if (isSmartPackerCooldownModeEnabled()) {
+        if (isSmartPackerCooldownModeEnabled(config)) {
             lore.add(buildSmartPackerCooldownLore(remainingCooldownTicks));
-        } else if (getConfig().getBoolean("auto_pack.enabled", false)) {
+        } else if (config.getBoolean("auto_pack.enabled", false)) {
             lore.add(Component.text("Auto mode: ", NamedTextColor.GRAY)
                     .append(Component.text(autoPackEnabled ? "Enabled" : "Disabled",
                             autoPackEnabled ? NamedTextColor.GREEN : NamedTextColor.RED))
@@ -570,12 +604,17 @@ public final class SmartPack extends JavaPlugin implements Listener {
                     .decoration(TextDecoration.ITALIC, false));
         }
 
+        var data = meta.getPersistentDataContainer();
+        if (name.equals(meta.displayName()) && lore.equals(meta.lore())
+                && meta.hasEnchantmentGlintOverride() && meta.getEnchantmentGlintOverride()
+                && Byte.valueOf((byte) 1).equals(data.get(smartPackerItemKey, PersistentDataType.BYTE))) {
+            return false;
+        }
+        meta.displayName(name);
         meta.lore(lore);
         meta.setEnchantmentGlintOverride(true);
-        meta.getPersistentDataContainer().set(smartPackerItemKey, PersistentDataType.BYTE, (byte) 1);
-
-        item.setItemMeta(meta);
-        return true;
+        data.set(smartPackerItemKey, PersistentDataType.BYTE, (byte) 1);
+        return item.setItemMeta(meta);
     }
 
     private Component buildSmartPackerCooldownLore(final long remainingCooldownTicks) {
@@ -669,84 +708,222 @@ public final class SmartPack extends JavaPlugin implements Listener {
         }
     }
 
-    private void updateConfigIfNeeded() {
-        FileConfiguration config = getConfig();
-        int existingVersion = config.getInt("config-version", 0);
-
-        try (InputStream input = getResource("config.yml")) {
-            if (input == null) {
-                getLogger().warning("Could not load bundled config.yml from plugin jar.");
-                return;
+    private LoadedConfig loadPluginConfig(final boolean startup) {
+        Path path = getDataFolder().toPath().resolve("config.yml");
+        try {
+            ConfigFile original = readConfigFile(path);
+            if (original == null && !startup) {
+                throw new NoSuchFileException(path.toString());
             }
 
-            YamlConfiguration defaultConfig = YamlConfiguration.loadConfiguration(
-                    new InputStreamReader(input, StandardCharsets.UTF_8)
-            );
-
-            config.setDefaults(defaultConfig);
-            config.options().copyDefaults(true);
-
-            if (existingVersion < 18) {
-                migrateBuiltInPackRecipes(config, defaultConfig);
+            YamlConfiguration defaults = readBundledConfig("config.yml");
+            YamlConfiguration candidate = new YamlConfiguration();
+            if (original == null) {
+                candidate.options().setHeader(defaults.options().getHeader());
+                candidate.options().setFooter(defaults.options().getFooter());
+            } else {
+                candidate.loadFromString(original.contents());
+                if (candidate.getKeys(false).isEmpty()) {
+                    throw new InvalidConfigurationException("The file contains no settings.");
+                }
             }
 
-            updateCraftingTableContainerSettings(config, defaultConfig);
-            config.set("config-version", CURRENT_CONFIG_VERSION);
-            saveConfig();
+            int existingVersion = original == null ? CURRENT_CONFIG_VERSION : getConfigVersion(candidate);
+            boolean changed = updateConfigIfNeeded(candidate, defaults, existingVersion);
+            validateConfig(candidate);
 
+            ShapedRecipe recipe = null;
+            if (getActivationMode(candidate) == ActivationMode.SMART_PACKER_ITEM) {
+                recipe = createSmartPackerRecipeFromConfig(candidate);
+                if (recipe == null) {
+                    throw new InvalidConfigurationException("Fix activation.smart_packer_item.recipe for SMART_PACKER_ITEM mode.");
+                }
+            }
+            // Initial discovery waits for ServerLoadEvent so recipes from other plugins are available.
+            PackRecipeCatalog catalog = startup ? null : buildPackRecipeCatalog(candidate);
+
+            if (original == null || changed) {
+                writeConfigFile(path, candidate, original);
+            }
             if (existingVersion < CURRENT_CONFIG_VERSION) {
                 getLogger().info("Updated config.yml from version " + existingVersion
                         + " to version " + CURRENT_CONFIG_VERSION + ".");
             }
-        } catch (Exception ex) {
-            getLogger().severe("Failed to update config.yml: " + ex.getMessage());
-            ex.printStackTrace();
+            return new LoadedConfig(candidate, recipe, catalog);
+        } catch (IOException | InvalidConfigurationException | RuntimeException ex) {
+            String action = startup ? "Fix or restore the configuration and restart the server. SmartPack is disabled."
+                    : "The previous settings and recipes are still active. Fix or restore the configuration and run /pack reload.";
+            getLogger().log(startup ? Level.SEVERE : Level.WARNING,
+                    "Could not " + (startup ? "start with " : "reload ") + path.toAbsolutePath() + ". " + action, ex);
+            return null;
         }
     }
 
-    private void updateCraftingTableContainerSettings(final FileConfiguration config, final FileConfiguration defaults) {
+    private record LoadedConfig(FileConfiguration config, ShapedRecipe smartPackerRecipe, PackRecipeCatalog catalog) {}
+
+    private record ConfigFile(String contents, Object fileKey, FileTime modified, boolean symbolicLink) {}
+
+    private ConfigFile readConfigFile(final Path path) throws IOException {
+        try {
+            BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attributes.isRegularFile() && !attributes.isSymbolicLink()) {
+                throw new IOException("Expected a regular file or a symbolic link to a regular file.");
+            }
+            if (attributes.isSymbolicLink() && !Files.isRegularFile(path)) {
+                throw new IOException("The config.yml symbolic link must point to a readable regular file.");
+            }
+            return new ConfigFile(Files.readString(path, StandardCharsets.UTF_8), attributes.fileKey(),
+                    attributes.lastModifiedTime(), attributes.isSymbolicLink());
+        } catch (NoSuchFileException ex) {
+            if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
+            throw new IOException("Could not read config.yml.", ex);
+        } catch (IOException ex) {
+            throw new IOException("Could not read config.yml.", ex);
+        }
+    }
+
+    private YamlConfiguration readBundledConfig(final String name) throws IOException, InvalidConfigurationException {
+        try (InputStream input = getResource(name)) {
+            if (input == null) {
+                throw new IOException("Missing bundled " + name + " in the SmartPack JAR.");
+            }
+            YamlConfiguration config = new YamlConfiguration();
+            config.loadFromString(new String(input.readAllBytes(), StandardCharsets.UTF_8));
+            return config;
+        }
+    }
+
+    private int getConfigVersion(final FileConfiguration config) throws InvalidConfigurationException {
+        Object value = config.get("config-version");
+        if (value == null) {
+            return 0;
+        }
+        if (!(value instanceof Integer version) || version < 0) {
+            throw new InvalidConfigurationException("config-version must be a non-negative integer.");
+        }
+        if (version > CURRENT_CONFIG_VERSION) {
+            throw new InvalidConfigurationException("Config version " + version + " is newer than supported version "
+                    + CURRENT_CONFIG_VERSION + ". Install a compatible SmartPack release or restore an older config.yml.");
+        }
+        return version;
+    }
+
+    private boolean updateConfigIfNeeded(
+            final FileConfiguration config, final FileConfiguration defaults, final int existingVersion
+    ) throws IOException, InvalidConfigurationException {
+        if (existingVersion < 18) {
+            migrateBuiltInPackRecipes(config, defaults);
+        }
+
+        boolean containersMigrated = updateCraftingTableContainerSettings(config, defaults);
+        boolean defaultsAdded = materializeConfigDefaults(config, defaults);
+        if (existingVersion < CURRENT_CONFIG_VERSION) {
+            config.set("config-version", CURRENT_CONFIG_VERSION);
+        }
+        config.setDefaults(defaults);
+        config.options().copyDefaults(true);
+        return containersMigrated || defaultsAdded || existingVersion < CURRENT_CONFIG_VERSION;
+    }
+
+    private boolean materializeConfigDefaults(final ConfigurationSection config, final ConfigurationSection defaults)
+            throws InvalidConfigurationException {
+        boolean changed = false;
+        for (String key : defaults.getKeys(false)) {
+            Object value = defaults.get(key);
+            if (!config.contains(key, true)) {
+                if (value instanceof ConfigurationSection) {
+                    config.createSection(key);
+                } else {
+                    config.set(key, value);
+                }
+                config.setComments(key, defaults.getComments(key));
+                config.setInlineComments(key, defaults.getInlineComments(key));
+                changed = true;
+            }
+            if (value instanceof ConfigurationSection sectionDefaults) {
+                ConfigurationSection section = config.getConfigurationSection(key);
+                if (section == null) {
+                    throw new InvalidConfigurationException(sectionDefaults.getCurrentPath() + " must be a YAML mapping.");
+                }
+                changed |= materializeConfigDefaults(section, sectionDefaults);
+            }
+        }
+        return changed;
+    }
+
+    private void writeConfigFile(final Path path, final FileConfiguration config, final ConfigFile original) throws IOException {
+        Path staged = null;
+        try {
+            if (original != null && original.symbolicLink()) {
+                throw new IOException("config.yml is a symbolic link. Back it up and use a standalone file for migration.");
+            }
+            // The JDK's Unix attribute view exposes the link count. Windows NIO has no equivalent.
+            boolean canCheckHardLinks = path.getFileSystem().supportedFileAttributeViews().contains("unix");
+            if (original != null && !canCheckHardLinks) {
+                getLogger().warning("This filesystem provider does not expose hard-link counts. "
+                        + "Replacing config.yml can leave other hard-linked names on the old settings. "
+                        + "Use a backed-up standalone config.yml for upgrades.");
+            }
+            Files.createDirectories(path.getParent());
+            staged = Files.createTempFile(path.getParent(), "config-", ".yml.tmp");
+            Files.writeString(staged, config.saveToString(), StandardCharsets.UTF_8);
+            if (!Objects.equals(original, readConfigFile(path))) {
+                throw new IOException("config.yml changed while SmartPack was loading it. Retry with the latest file.");
+            }
+            if (original != null && canCheckHardLinks
+                    && (int) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS) > 1) {
+                throw new IOException("config.yml has multiple hard links. Back it up and use a standalone file for migration.");
+            }
+            Files.move(staged, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException ex) {
+            if (staged != null) {
+                try {
+                    Files.deleteIfExists(staged);
+                } catch (IOException cleanupFailure) {
+                    ex.addSuppressed(cleanupFailure);
+                }
+            }
+            throw new IOException("Could not write config.yml safely. " + ex.getMessage(), ex);
+        }
+    }
+
+    private boolean updateCraftingTableContainerSettings(final FileConfiguration config, final FileConfiguration defaults) {
         String legacyPath = "requirements.crafting_table_check_containers";
         String bundlesPath = "requirements.crafting_table_check_bundles";
-        String shulkerBoxesPath = "requirements.crafting_table_check_shulker_boxes";
 
+        if (!config.contains(legacyPath, true)) {
+            return false;
+        }
         if (!config.contains(bundlesPath, true)) {
             config.set(bundlesPath, config.getBoolean(legacyPath, defaults.getBoolean(bundlesPath)));
             config.setComments(bundlesPath, defaults.getComments(bundlesPath));
         }
-        if (!config.contains(shulkerBoxesPath, true)) {
-            config.set(shulkerBoxesPath, defaults.getBoolean(shulkerBoxesPath));
-            config.setComments(shulkerBoxesPath, defaults.getComments(shulkerBoxesPath));
-        }
         config.set(legacyPath, null);
+        return true;
     }
 
     private void migrateBuiltInPackRecipes(final FileConfiguration config, final FileConfiguration defaults)
-            throws IOException {
-        try (InputStream input = getResource("legacy-pack-defaults.yml")) {
-            if (input == null) {
-                throw new IOException("Could not load the previous built-in pack recipes.");
-            }
-            YamlConfiguration legacy = YamlConfiguration.loadConfiguration(
-                    new InputStreamReader(input, StandardCharsets.UTF_8)
-            );
-            if (config.options().getHeader().equals(legacy.options().getHeader())) {
-                config.options().setHeader(defaults.options().getHeader());
-            }
-            if (config.getComments("pack").equals(legacy.getComments("pack"))) {
-                config.setComments("pack", defaults.getComments("pack"));
-            }
+            throws IOException, InvalidConfigurationException {
+        YamlConfiguration legacy = readBundledConfig("legacy-pack-defaults.yml");
+        if (config.options().getHeader().equals(legacy.options().getHeader())) {
+            config.options().setHeader(defaults.options().getHeader());
+        }
+        if (config.getComments("pack").equals(legacy.getComments("pack"))) {
+            config.setComments("pack", defaults.getComments("pack"));
+        }
 
-            ConfigurationSection customRules = config.getConfigurationSection("pack");
-            ConfigurationSection oldDefaults = legacy.getConfigurationSection("pack");
-            if (customRules == null || oldDefaults == null) {
-                return;
-            }
-            for (String key : oldDefaults.getKeys(false)) {
-                ConfigurationSection rule = customRules.getConfigurationSection(key);
-                if (rule != null && rule.getValues(false).equals(oldDefaults.getConfigurationSection(key).getValues(false))
-                        && !hasPackRuleComments(customRules, key)) {
-                    customRules.set(key, null);
-                }
+        ConfigurationSection customRules = config.getConfigurationSection("pack");
+        ConfigurationSection oldDefaults = legacy.getConfigurationSection("pack");
+        if (customRules == null || oldDefaults == null) {
+            return;
+        }
+        for (String key : oldDefaults.getKeys(false)) {
+            ConfigurationSection rule = customRules.getConfigurationSection(key);
+            if (rule != null && rule.getValues(false).equals(oldDefaults.getConfigurationSection(key).getValues(false))
+                    && !hasPackRuleComments(customRules, key)) {
+                customRules.set(key, null);
             }
         }
     }
@@ -761,242 +938,41 @@ public final class SmartPack extends JavaPlugin implements Listener {
         return false;
     }
 
-    private void validateConfig() {
-        validateActivationMode();
-        validateCraftingTableMode();
+    private void validateConfig(final FileConfiguration config) throws InvalidConfigurationException {
+        validateActivationMode(config);
+        validateCraftingTableMode(config);
     }
 
-    private void validateActivationMode() {
-        String mode = getConfig().getString("activation.mode", "COMMAND");
-        if (mode == null || mode.isBlank()) {
-            getLogger().warning("Config warning: activation.mode is missing or blank. Defaulting to COMMAND.");
-            return;
-        }
-
-        if (ActivationMode.fromString(mode) == null) {
-            getLogger().warning("Config warning: invalid activation.mode value '" + mode
-                    + "'. Valid values are COMMAND and SMART_PACKER_ITEM.");
+    private void validateActivationMode(final FileConfiguration config) throws InvalidConfigurationException {
+        Object value = config.get("activation.mode");
+        if (!(value instanceof String mode) || ActivationMode.fromString(mode) == null) {
+            throw new InvalidConfigurationException("Invalid activation.mode value '" + config.getString("activation.mode")
+                    + "'. Set it to COMMAND or SMART_PACKER_ITEM.");
         }
     }
 
-    private void validateCraftingTableMode() {
-        String mode = getConfig().getString("requirements.crafting_table_mode", "DISABLED");
-        if (mode == null || mode.isBlank()) {
-            getLogger().warning("Config warning: requirements.crafting_table_mode is missing or blank. Default behavior may be used.");
-            return;
-        }
-
-        switch (mode.trim().toUpperCase()) {
-            case "DISABLED", "INVENTORY_ONLY", "NEARBY_ONLY", "INVENTORY_OR_NEARBY" -> {
-                // valid
-            }
-            default -> getLogger().warning(
-                    "Config warning: invalid requirements.crafting_table_mode value '" + mode
-                            + "'. Valid values are DISABLED, INVENTORY_ONLY, NEARBY_ONLY, INVENTORY_OR_NEARBY."
-            );
+    private void validateCraftingTableMode(final FileConfiguration config) throws InvalidConfigurationException {
+        Object value = config.get("requirements.crafting_table_mode");
+        if (!(value instanceof String mode) || CraftingTableMode.fromString(mode) == null) {
+            throw new InvalidConfigurationException("Invalid requirements.crafting_table_mode value '"
+                    + config.getString("requirements.crafting_table_mode")
+                    + "'. Set it to DISABLED, INVENTORY_ONLY, NEARBY_ONLY, or INVENTORY_OR_NEARBY.");
         }
     }
 
     private void reloadPackRecipes() {
-        ConfigurationSection packSection = getConfig().getConfigurationSection("pack");
-        Set<Material> disabledInputs = validatePackRecipes(packSection);
-        packRecipeCatalog = PackRecipeCatalog.load(packSection, disabledInputs, Bukkit.recipeIterator(), getLogger());
+        packRecipeCatalog = buildPackRecipeCatalog(getConfig());
     }
 
-    private Set<Material> validatePackRecipes(final ConfigurationSection packSection) {
-        if (packSection == null) {
-            return Set.of();
-        }
-
-        Set<Material> disabledPackInputs = EnumSet.noneOf(Material.class);
-        boolean warnIfNotReversible = getConfig().getBoolean("validation.warn_if_not_reversible", true);
-        boolean disableNonReversible = getConfig().getBoolean("validation.disable_non_reversible_recipes", false);
-
-        for (String inputKey : packSection.getKeys(false)) {
-            ConfigurationSection rule = packSection.getConfigurationSection(inputKey);
-
-            if (rule == null) {
-                getLogger().warning("Config warning: pack entry '" + inputKey + "' is not a valid section.");
-                continue;
-            }
-
-            Material input = Material.matchMaterial(inputKey);
-            if (input == null) {
-                getLogger().warning("Config warning: invalid pack input material '" + inputKey + "'");
-            }
-
-            String outputName = rule.getString("output");
-            Material output = outputName == null ? null : Material.matchMaterial(outputName);
-            if (outputName == null || output == null) {
-                getLogger().warning("Config warning: invalid pack output material for '" + inputKey + "': '" + outputName + "'");
-            }
-
-            int ratioIn = rule.getInt("ratio_in");
-            int ratioOut = rule.getInt("ratio_out");
-
-            if (ratioIn <= 0) {
-                getLogger().warning("Config warning: pack entry '" + inputKey + "' has invalid ratio_in=" + ratioIn + ". It must be greater than 0.");
-            }
-
-            if (ratioOut <= 0) {
-                getLogger().warning("Config warning: pack entry '" + inputKey + "' has invalid ratio_out=" + ratioOut + ". It must be greater than 0.");
-            }
-
-            if (input != null && !input.isItem()) {
-                getLogger().warning("Config warning: pack input material '" + inputKey + "' is not an item material.");
-            }
-
-            if (output != null && !output.isItem()) {
-                getLogger().warning("Config warning: pack output material '" + outputName + "' is not an item material.");
-            }
-
-            if (input == null || output == null || ratioIn <= 0 || ratioOut <= 0 || !input.isItem() || !output.isItem()) {
-                continue;
-            }
-
-            boolean reversible = isRecipeReversible(input, output, ratioIn, ratioOut);
-
-            if (!reversible && warnIfNotReversible) {
-                getLogger().warning("Config warning: pack recipe '" + input + " -> " + output
-                        + "' does not appear reversible in the currently loaded server recipes.");
-            }
-
-            if (!reversible && disableNonReversible) {
-                disabledPackInputs.add(input);
-                getLogger().warning("Config warning: disabling non-reversible pack recipe for input '" + input + "'.");
-            }
-        }
-
-        if (!disabledPackInputs.isEmpty()) {
-            getLogger().warning("Disabled " + disabledPackInputs.size()
-                    + " non-reversible pack recipe(s): " + disabledPackInputs);
-        }
-        return disabledPackInputs;
-    }
-
-    private boolean isRecipeReversible(
-            final Material input,
-            final Material output,
-            final int ratioIn,
-            final int ratioOut
-    ) {
-        boolean forwardExists = hasSimpleConversionRecipe(input, output, ratioIn, ratioOut);
-        boolean reverseExists = hasSimpleConversionRecipe(output, input, ratioOut, ratioIn);
-
-        if (forwardExists && reverseExists) {
-            return true;
-        }
-
-        // Exception: if the forward recipe exists and the configured output belongs
-        // to a broader variant family (for example colored wool), allow the validator
-        // to consider it acceptable even if the reverse recipe is not exact-material reversible.
-        if (forwardExists && !reverseExists && materialHasVariants(output)) {
-            return true;
-        }
-
-        return false;
-    }
-
-    private boolean materialHasVariants(final Material material) {
-        String name = material.name();
-
-        // Quick explicit support for common Minecraft variant families that are
-        // often grouped by tags in datapacks.
-        if (name.endsWith("_WOOL")
-                || name.endsWith("_CARPET")
-                || name.endsWith("_BED")
-                || name.endsWith("_BANNER")
-                || name.endsWith("_CONCRETE")
-                || name.endsWith("_CONCRETE_POWDER")
-                || name.endsWith("_STAINED_GLASS")
-                || name.endsWith("_STAINED_GLASS_PANE")
-                || name.endsWith("_TERRACOTTA")
-                || name.endsWith("_SHULKER_BOX")
-                || name.endsWith("_CANDLE")
-                || name.endsWith("_DYE")) {
-            return true;
-        }
-
-        // Generic fallback: if another material exists with the same suffix after
-        // the first underscore, treat this as a variant family.
-        int underscoreIndex = name.indexOf('_');
-        if (underscoreIndex <= 0 || underscoreIndex >= name.length() - 1) {
-            return false;
-        }
-
-        String suffix = name.substring(underscoreIndex);
-
-        for (Material other : Material.values()) {
-            if (other == material) {
-                continue;
-            }
-
-            String otherName = other.name();
-            if (otherName.endsWith(suffix)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private boolean hasSimpleConversionRecipe(
-            final Material source,
-            final Material result,
-            final int sourceCount,
-            final int resultCount
-    ) {
-        List<Recipe> recipes = Bukkit.getRecipesFor(new ItemStack(result, resultCount));
-        for (Recipe recipe : recipes) {
-            if (matchesSimpleConversionRecipe(recipe, source, result, sourceCount, resultCount)) {
-                return true;
-            }
-        }
-
-        Iterator<Recipe> iterator = Bukkit.recipeIterator();
-        while (iterator.hasNext()) {
-            Recipe recipe = iterator.next();
-            if (matchesSimpleConversionRecipe(recipe, source, result, sourceCount, resultCount)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private boolean matchesSimpleConversionRecipe(
-            final Recipe recipe,
-            final Material source,
-            final Material result,
-            final int sourceCount,
-            final int resultCount
-    ) {
-        List<RecipeChoice> choices = PackRecipeCatalog.craftingIngredients(recipe);
-        if (choices.size() != sourceCount) {
-            return false;
-        }
-
-        ItemStack recipeResult = recipe.getResult();
-        if (recipeResult.getType() != result || recipeResult.getAmount() != resultCount) {
-            return false;
-        }
-
-        return choices.stream().allMatch(choice -> matchesSingleMaterialChoice(choice, source));
-    }
-
-    private boolean matchesSingleMaterialChoice(final RecipeChoice choice, final Material source) {
-        if (choice instanceof RecipeChoice.MaterialChoice materialChoice) {
-            return materialChoice.getChoices().size() == 1
-                    && materialChoice.getChoices().contains(source);
-        }
-
-        if (choice instanceof RecipeChoice.ExactChoice exactChoice) {
-            return exactChoice.getChoices().size() == 1
-                    && exactChoice.getChoices().getFirst().getType() == source
-                    && exactChoice.getChoices().getFirst().getAmount() == 1;
-        }
-
-        return false;
+    private PackRecipeCatalog buildPackRecipeCatalog(final FileConfiguration config) {
+        // The Smart Packer result carries metadata so it does not qualify as a plain-item conversion.
+        return PackRecipeCatalog.load(
+                config.getConfigurationSection("pack"),
+                config.getBoolean("validation.warn_if_not_reversible", true),
+                config.getBoolean("validation.disable_non_reversible_recipes", false),
+                Bukkit.recipeIterator(),
+                getLogger()
+        );
     }
 
     private int removeSmartPackerItems(final ItemStack[] contents) {
@@ -1019,30 +995,21 @@ public final class SmartPack extends JavaPlugin implements Listener {
         return removed;
     }
 
-    private void refreshSmartPackerRecipe() {
+    private void refreshSmartPackerRecipe(final ShapedRecipe recipe) {
         unregisterSmartPackerRecipe();
 
-        if (!isSmartPackerItemModeEnabled()) {
-            return;
+        if (recipe != null) {
+            Bukkit.addRecipe(recipe);
+            getLogger().info("Registered Smart Packer crafting recipe.");
         }
-
-        ShapedRecipe recipe = createSmartPackerRecipeFromConfig();
-        if (recipe == null) {
-            getLogger().warning("Smart Packer item mode is enabled, but the configured recipe is invalid. "
-                    + "The Smart Packer recipe was not registered.");
-            return;
-        }
-
-        Bukkit.addRecipe(recipe);
-        getLogger().info("Registered Smart Packer crafting recipe.");
     }
 
     private void unregisterSmartPackerRecipe() {
         Bukkit.removeRecipe(smartPackerRecipeKey);
     }
 
-    private ShapedRecipe createSmartPackerRecipeFromConfig() {
-        ConfigurationSection recipeSection = getConfig().getConfigurationSection("activation.smart_packer_item.recipe");
+    private ShapedRecipe createSmartPackerRecipeFromConfig(final FileConfiguration config) {
+        ConfigurationSection recipeSection = config.getConfigurationSection("activation.smart_packer_item.recipe");
         if (recipeSection == null) {
             getLogger().warning("Config warning: missing activation.smart_packer_item.recipe section.");
             return null;
@@ -1081,6 +1048,11 @@ public final class SmartPack extends JavaPlugin implements Listener {
             }
         }
 
+        if (usedKeys.isEmpty()) {
+            getLogger().warning("Config warning: the Smart Packer recipe must use at least one ingredient.");
+            return null;
+        }
+
         ConfigurationSection ingredientsSection = recipeSection.getConfigurationSection("ingredients");
         if (ingredientsSection == null) {
             getLogger().warning("Config warning: missing activation.smart_packer_item.recipe.ingredients section.");
@@ -1089,7 +1061,7 @@ public final class SmartPack extends JavaPlugin implements Listener {
 
         ShapedRecipe recipe;
         try {
-            recipe = new ShapedRecipe(smartPackerRecipeKey, createSmartPackerItem());
+            recipe = new ShapedRecipe(smartPackerRecipeKey, createSmartPackerItem(config));
             recipe.shape(shape);
         } catch (IllegalArgumentException ex) {
             getLogger().warning("Config warning: failed to build Smart Packer recipe shape: " + ex.getMessage());
@@ -1100,7 +1072,7 @@ public final class SmartPack extends JavaPlugin implements Listener {
             String materialName = ingredientsSection.getString(String.valueOf(key));
             Material ingredient = materialName == null ? null : Material.matchMaterial(materialName);
 
-            if (ingredient == null || !ingredient.isItem()) {
+            if (ingredient == null || ingredient.isAir() || !ingredient.isItem()) {
                 getLogger().warning("Config warning: invalid Smart Packer recipe ingredient '" + key
                         + "' = '" + materialName + "'.");
                 return null;

@@ -12,139 +12,240 @@ import org.bukkit.inventory.ShapelessRecipe;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
 
-record PackRecipeCatalog(ConfigurationSection rules, Set<Material> disabledInputs) {
+record PackRecipeCatalog(ConfigurationSection rules, List<PackRule> effectiveRules, Set<Material> disabledInputs) {
 
     static PackRecipeCatalog load(
             final ConfigurationSection customRules,
-            final Set<Material> disabledInputs,
+            final boolean warnIfNotReversible,
+            final boolean disableNonReversible,
             final Iterator<Recipe> serverRecipes,
             final Logger logger
     ) {
-        ConfigurationSection rules = new MemoryConfiguration();
-        Set<Material> customInputs = EnumSet.noneOf(Material.class);
-        Map<Material, Set<Material>> outputsByInput = new EnumMap<>(Material.class);
-        if (customRules != null) {
-            for (String key : customRules.getKeys(false)) {
-                ConfigurationSection rule = customRules.getConfigurationSection(key);
-                if (rule == null) {
-                    rules.set(key, customRules.get(key));
-                } else {
-                    rules.createSection(key, rule.getValues(false));
-                }
+        Set<PackRule> plainConversions = new HashSet<>();
+        Set<PackRule> discoverableConversions = new HashSet<>();
+        serverRecipes.forEachRemaining(recipe -> collectConversions(recipe, plainConversions, discoverableConversions));
 
-                Material input = Material.matchMaterial(key);
-                if (input == null) {
+        Map<Material, List<String>> customKeys = collectCustomKeys(customRules, logger);
+        Set<Material> disabledInputs = EnumSet.noneOf(Material.class);
+        Map<Material, PackRule> custom = new LinkedHashMap<>();
+        for (var entry : customKeys.entrySet()) {
+            Material input = entry.getKey();
+            List<String> keys = entry.getValue();
+            if (keys.size() != 1) {
+                logger.warning("Skipping custom pack recipes for " + input + " because multiple keys identify it: "
+                        + keys.stream().sorted().toList() + ". Keep only one definition.");
+                continue;
+            }
+
+            PackRule rule = readCustomRule(customRules, keys.getFirst(), input, logger);
+            if (rule == null) {
+                continue;
+            }
+
+            if (!plainConversions.contains(rule) || !plainConversions.contains(rule.reverse())) {
+                boolean variantAllowed = plainConversions.contains(rule) && isSupportedVariantOutput(rule.output());
+                boolean disabled = disableNonReversible && !variantAllowed;
+                if (warnIfNotReversible || disabled) {
+                    String action = variantAllowed ? " The custom variant exception allows this conversion."
+                            : disabled ? " The conversion is disabled." : "";
+                    logger.warning("Custom pack recipe " + rule.ratioIn() + " " + input + " -> " + rule.ratioOut()
+                            + " " + rule.output() + " has no exact plain-item round trip." + action);
+                }
+                if (disabled) {
+                    disabledInputs.add(input);
                     continue;
                 }
-                customInputs.add(input);
-                if (rule == null || disabledInputs.contains(input)
-                        || rule.getInt("ratio_in") <= 0 || rule.getInt("ratio_out") <= 0) {
-                    continue;
-                }
-                String outputName = rule.getString("output");
-                Material output = outputName == null ? null : Material.matchMaterial(outputName);
-                if (output != null) {
-                    outputsByInput.computeIfAbsent(input, ignored -> EnumSet.noneOf(Material.class)).add(output);
-                }
+            }
+            custom.put(input, rule);
+        }
+
+        Map<Material, PackRule> effective = new LinkedHashMap<>();
+        for (PackRule rule : custom.values()) {
+            if (reachesInput(rule, custom)) {
+                logger.warning("Skipping custom pack recipe for " + rule.input() + " because it forms a custom cycle.");
+            } else {
+                effective.put(rule.input(), rule);
             }
         }
 
-        Set<Conversion> conversions = new LinkedHashSet<>();
-        serverRecipes.forEachRemaining(recipe -> collectConversions(recipe, conversions));
-        Map<Material, List<Conversion>> candidates = new EnumMap<>(Material.class);
-        for (Conversion conversion : conversions) {
-            if (conversion.inputCount() > conversion.outputCount() && !customInputs.contains(conversion.input())
-                    && conversions.contains(conversion.reverse())) {
-                candidates.computeIfAbsent(conversion.input(), ignored -> new ArrayList<>()).add(conversion);
+        Map<Material, List<PackRule>> candidates = new EnumMap<>(Material.class);
+        for (PackRule rule : discoverableConversions) {
+            // A recognized configured input keeps precedence even when its definition is rejected.
+            if (!customKeys.containsKey(rule.input()) && rule.ratioIn() > rule.ratioOut()
+                    && discoverableConversions.contains(rule.reverse())) {
+                candidates.computeIfAbsent(rule.input(), ignored -> new ArrayList<>()).add(rule);
             }
         }
 
-        List<Conversion> discovered = new ArrayList<>();
-        for (Map.Entry<Material, List<Conversion>> entry : candidates.entrySet()) {
+        List<PackRule> discovered = new ArrayList<>();
+        for (var entry : candidates.entrySet()) {
             if (entry.getValue().size() != 1) {
                 logger.warning("Multiple reversible pack recipes for " + entry.getKey()
                         + ". Choose a conversion in config.yml under pack.");
-                continue;
+            } else {
+                discovered.add(entry.getValue().getFirst());
             }
-            Conversion conversion = entry.getValue().getFirst();
-            outputsByInput.put(conversion.input(), Set.of(conversion.output()));
-            discovered.add(conversion);
         }
 
-        // Evaluate the complete graph before adding any automatic rule to the packing loop.
-        for (Conversion conversion : discovered) {
-            if (reachesInput(conversion.output(), conversion.input(), outputsByInput, EnumSet.noneOf(Material.class))) {
-                logger.warning("Skipping automatic pack recipe for " + conversion.input()
-                        + " because it would form a cycle.");
-                continue;
-            }
-            rules.createSection(conversion.input().name(), Map.of(
-                    "output", conversion.output().name(),
-                    "ratio_in", conversion.inputCount(),
-                    "ratio_out", conversion.outputCount()
-            ));
+        // Keep valid custom edges when an automatic recipe would complete a cycle.
+        Map<Material, PackRule> combined = new EnumMap<>(Material.class);
+        combined.putAll(effective);
+        for (PackRule rule : discovered) {
+            combined.put(rule.input(), rule);
         }
-        return new PackRecipeCatalog(rules, Set.copyOf(disabledInputs));
+        for (PackRule rule : discovered) {
+            if (reachesInput(rule, combined)) {
+                logger.warning("Skipping automatic pack recipe for " + rule.input() + " because it would form a cycle.");
+            } else {
+                effective.put(rule.input(), rule);
+            }
+        }
+
+        ConfigurationSection view = new MemoryConfiguration();
+        for (PackRule rule : effective.values()) {
+            view.createSection(rule.input().name(), Map.of(
+                    "output", rule.output().name(), "ratio_in", rule.ratioIn(), "ratio_out", rule.ratioOut()));
+        }
+        return new PackRecipeCatalog(view, List.copyOf(effective.values()), Set.copyOf(disabledInputs));
     }
 
-    private static boolean reachesInput(
-            final Material material,
-            final Material target,
-            final Map<Material, Set<Material>> outputsByInput,
-            final Set<Material> visited
+    private static Map<Material, List<String>> collectCustomKeys(
+            final ConfigurationSection customRules, final Logger logger
     ) {
-        if (material == target) {
-            return true;
+        Map<Material, List<String>> keys = new LinkedHashMap<>();
+        if (customRules != null) {
+            for (String key : customRules.getKeys(false)) {
+                Material material = Material.matchMaterial(key);
+                if (!isItem(material)) {
+                    logger.warning("Skipping custom pack entry '" + key + "' because its input is not an item material.");
+                    continue;
+                }
+                keys.computeIfAbsent(material, ignored -> new ArrayList<>()).add(key);
+            }
         }
-        if (!visited.add(material)) {
-            return false;
+        return keys;
+    }
+
+    private static PackRule readCustomRule(
+            final ConfigurationSection customRules, final String key, final Material input, final Logger logger
+    ) {
+        ConfigurationSection section = customRules.getConfigurationSection(key);
+        if (section == null) {
+            logger.warning("Skipping custom pack entry '" + key + "' because it must be a mapping.");
+            return null;
         }
-        for (Material output : outputsByInput.getOrDefault(material, Set.of())) {
-            if (reachesInput(output, target, outputsByInput, visited)) {
+
+        String outputName = section.getString("output");
+        Material output = outputName == null ? null : Material.matchMaterial(outputName);
+        if (!isItem(output)) {
+            logger.warning("Skipping custom pack entry '" + key + "' because output '" + outputName
+                    + "' is not an item material.");
+            return null;
+        }
+        if (input == output) {
+            logger.warning("Skipping custom pack entry '" + key + "' because it produces its own input.");
+            return null;
+        }
+        if (!(section.get("ratio_in") instanceof Integer ratioIn) || ratioIn <= 0
+                || !(section.get("ratio_out") instanceof Integer ratioOut) || ratioOut <= 0) {
+            logger.warning("Skipping custom pack entry '" + key + "' because ratio_in and ratio_out must be positive"
+                    + " integers no greater than " + Integer.MAX_VALUE + ".");
+            return null;
+        }
+        return new PackRule(input, output, ratioIn, ratioOut);
+    }
+
+    private static boolean isItem(final Material material) {
+        return material != null && !material.isAir() && material.isItem();
+    }
+
+    private static boolean reachesInput(final PackRule rule, final Map<Material, PackRule> graph) {
+        Set<Material> visited = EnumSet.noneOf(Material.class);
+        Material material = rule.output();
+        while (visited.add(material)) {
+            if (material == rule.input()) {
                 return true;
             }
+            PackRule next = graph.get(material);
+            if (next == null) {
+                return false;
+            }
+            material = next.output();
         }
         return false;
     }
 
-    private static void collectConversions(final Recipe recipe, final Set<Conversion> conversions) {
+    private static void collectConversions(
+            final Recipe recipe, final Set<PackRule> plainConversions, final Set<PackRule> discoverableConversions
+    ) {
         List<RecipeChoice> choices = craftingIngredients(recipe);
         if (choices.isEmpty()) {
             return;
         }
 
-        Set<Material> inputs = EnumSet.noneOf(Material.class);
-        if (choices.getFirst() instanceof RecipeChoice.MaterialChoice firstChoice) {
-            inputs.addAll(firstChoice.getChoices());
-        }
-        for (RecipeChoice choice : choices) {
-            if (!(choice instanceof RecipeChoice.MaterialChoice materialChoice)) {
-                return;
-            }
-            inputs.retainAll(materialChoice.getChoices());
-            if (inputs.isEmpty()) {
-                return;
-            }
-        }
-
         ItemStack result = recipe.getResult();
         Material output = result.getType();
-        if (output.isAir() || !output.isItem() || result.getAmount() <= 0 || result.hasItemMeta()) {
+        if (!isItem(output) || result.getAmount() <= 0 || result.hasItemMeta()
+                || !result.isSimilar(ItemStack.of(output))) {
             return;
         }
 
+        Set<Material> inputs = plainMaterials(choices.getFirst());
+        boolean onlyMaterialChoices = true;
+        for (RecipeChoice choice : choices) {
+            inputs.retainAll(plainMaterials(choice));
+            if (inputs.isEmpty()) {
+                return;
+            }
+            onlyMaterialChoices &= choice instanceof RecipeChoice.MaterialChoice;
+        }
         for (Material input : inputs) {
-            if (input != output && !input.isAir() && input.isItem() && input.getCraftingRemainingItem() == null) {
-                conversions.add(new Conversion(input, output, choices.size(), result.getAmount()));
+            if (input != output && isItem(input) && input.getCraftingRemainingItem() == null) {
+                PackRule rule = new PackRule(input, output, choices.size(), result.getAmount());
+                plainConversions.add(rule);
+                if (onlyMaterialChoices) {
+                    discoverableConversions.add(rule);
+                }
             }
         }
+    }
+
+    private static Set<Material> plainMaterials(final RecipeChoice choice) {
+        Set<Material> materials = EnumSet.noneOf(Material.class);
+        if (choice instanceof RecipeChoice.MaterialChoice materialChoice) {
+            materials.addAll(materialChoice.getChoices());
+        } else if (choice instanceof RecipeChoice.ExactChoice exactChoice) {
+            for (ItemStack stack : exactChoice.getChoices()) {
+                if (isItem(stack.getType()) && stack.isSimilar(ItemStack.of(stack.getType()))) {
+                    materials.add(stack.getType());
+                }
+            }
+        }
+        return materials;
+    }
+
+    private static boolean isSupportedVariantOutput(final Material material) {
+        String name = material.name();
+        return name.endsWith("_WOOL")
+                || name.endsWith("_CARPET")
+                || name.endsWith("_BED")
+                || name.endsWith("_BANNER")
+                || name.endsWith("_CONCRETE")
+                || name.endsWith("_CONCRETE_POWDER")
+                || name.endsWith("_STAINED_GLASS")
+                || name.endsWith("_STAINED_GLASS_PANE")
+                || name.endsWith("_TERRACOTTA")
+                || name.endsWith("_SHULKER_BOX")
+                || name.endsWith("_CANDLE")
+                || name.endsWith("_DYE");
     }
 
     static List<RecipeChoice> craftingIngredients(final Recipe recipe) {
@@ -173,9 +274,4 @@ record PackRecipeCatalog(ConfigurationSection rules, Set<Material> disabledInput
         return ingredients;
     }
 
-    private record Conversion(Material input, Material output, int inputCount, int outputCount) {
-        private Conversion reverse() {
-            return new Conversion(output, input, outputCount, inputCount);
-        }
-    }
 }

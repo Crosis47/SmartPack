@@ -12,15 +12,20 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.logging.Level;
 
 public final class PlayerExclusionStore {
 
@@ -28,7 +33,10 @@ public final class PlayerExclusionStore {
 
     private final JavaPlugin plugin;
     private final File databaseFile;
-    private final ExecutorService writeExecutor;
+    private final ScheduledExecutorService writeExecutor;
+    private final Set<CompletableFuture<Void>> outstandingWrites = ConcurrentHashMap.newKeySet();
+    // Owned by the writer. A newer submission replaces any failed snapshot for the same setting.
+    private final Map<WriteKey, SqlWrite> failedWrites = new LinkedHashMap<>();
 
     public PlayerExclusionStore(
             final JavaPlugin plugin,
@@ -36,17 +44,14 @@ public final class PlayerExclusionStore {
     ) {
         this.plugin = plugin;
         this.databaseFile = databaseFile;
-        this.writeExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
-            @Override
-            public Thread newThread(final Runnable runnable) {
-                Thread thread = new Thread(runnable, plugin.getName() + "-sqlite-writer");
-                thread.setDaemon(true);
-                return thread;
-            }
+        this.writeExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, plugin.getName() + "-sqlite-writer");
+            thread.setDaemon(true);
+            return thread;
         });
     }
 
-    public synchronized void initialize() throws SQLException {
+    public void initialize() throws SQLException {
         ensureDataDirectoryExists();
 
         try {
@@ -58,9 +63,10 @@ public final class PlayerExclusionStore {
         try (Connection connection = openConnection()) {
             createSchema(connection);
         }
+        writeExecutor.scheduleWithFixedDelay(this::retryFailedWrites, 5, 5, TimeUnit.SECONDS);
     }
 
-    public synchronized Map<UUID, Set<Material>> loadPersistentExclusions() throws SQLException {
+    public Map<UUID, Set<Material>> loadPersistentExclusions() throws SQLException {
         Map<UUID, Set<Material>> exclusionsByPlayer = new HashMap<>();
 
         try (
@@ -97,7 +103,7 @@ public final class PlayerExclusionStore {
         return exclusionsByPlayer;
     }
 
-    public synchronized Map<UUID, Boolean> loadAutoPackPreferences() throws SQLException {
+    public Map<UUID, Boolean> loadAutoPackPreferences() throws SQLException {
         Map<UUID, Boolean> preferencesByPlayer = new HashMap<>();
 
         try (
@@ -126,53 +132,24 @@ public final class PlayerExclusionStore {
         return preferencesByPlayer;
     }
 
-    public synchronized void setPersistentExclusion(
-            final UUID playerId,
-            final Material material,
-            final boolean excluded
-    ) throws SQLException {
-        try (Connection connection = openConnection()) {
-            if (excluded) {
-                insertPersistentExclusion(connection, playerId, material);
-            } else {
-                deletePersistentExclusion(connection, playerId, material);
-            }
-        }
-    }
-
-    public synchronized void replacePersistentExclusions(
+    private void replacePersistentExclusions(
             final UUID playerId,
             final Set<Material> materials
     ) throws SQLException {
-        try (Connection connection = openConnection()) {
-            boolean originalAutoCommit = connection.getAutoCommit();
-            connection.setAutoCommit(false);
-
-            try {
-                try (
-                        PreparedStatement deleteStatement = connection.prepareStatement(
-                                "DELETE FROM player_excluded_inputs WHERE player_uuid = ?"
-                        )
-                ) {
-                    deleteStatement.setString(1, playerId.toString());
-                    deleteStatement.executeUpdate();
-                }
-
-                for (Material material : materials) {
-                    insertPersistentExclusion(connection, playerId, material);
-                }
-
-                connection.commit();
-            } catch (Exception ex) {
-                connection.rollback();
-                throw ex;
-            } finally {
-                connection.setAutoCommit(originalAutoCommit);
+        writeTransaction(connection -> {
+            try (PreparedStatement deleteStatement = connection.prepareStatement(
+                    "DELETE FROM player_excluded_inputs WHERE player_uuid = ?")) {
+                deleteStatement.setString(1, playerId.toString());
+                deleteStatement.executeUpdate();
             }
-        }
+
+            for (Material material : materials) {
+                insertPersistentExclusion(connection, playerId, material);
+            }
+        });
     }
 
-    public void replacePersistentExclusionsAsync(
+    public CompletableFuture<Void> replacePersistentExclusionsAsync(
             final UUID playerId,
             final Set<Material> materials
     ) {
@@ -180,82 +157,155 @@ public final class PlayerExclusionStore {
                 ? EnumSet.noneOf(Material.class)
                 : EnumSet.copyOf(materials);
 
-        writeExecutor.execute(() -> {
-            try {
-                replacePersistentExclusions(playerId, snapshot);
-            } catch (Exception ex) {
-                plugin.getLogger().severe("Failed to persist SQLite exclusions asynchronously for player "
-                        + playerId + ": " + ex.getMessage());
-                ex.printStackTrace();
-            }
-        });
+        return submitWrite(new WriteKey(playerId, "persistent exclusions"),
+                () -> replacePersistentExclusions(playerId, snapshot));
     }
 
-    public synchronized void setAutoPackEnabled(
+    private void setAutoPackEnabled(
             final UUID playerId,
             final boolean enabled
     ) throws SQLException {
-        try (
-                Connection connection = openConnection();
-                PreparedStatement statement = connection.prepareStatement(
-                        "INSERT OR REPLACE INTO " + AUTO_PACK_PREFERENCES_TABLE + " "
-                                + "(player_uuid, enabled) VALUES (?, ?)"
-                )
-        ) {
-            statement.setString(1, playerId.toString());
-            statement.setInt(2, enabled ? 1 : 0);
-            statement.executeUpdate();
-        }
-    }
-
-    public void setAutoPackEnabledAsync(
-            final UUID playerId,
-            final boolean enabled
-    ) {
-        writeExecutor.execute(() -> {
-            try {
-                setAutoPackEnabled(playerId, enabled);
-            } catch (Exception ex) {
-                plugin.getLogger().severe("Failed to persist auto-pack preference asynchronously for player "
-                        + playerId + ": " + ex.getMessage());
-                ex.printStackTrace();
+        writeTransaction(connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT OR REPLACE INTO " + AUTO_PACK_PREFERENCES_TABLE + " (player_uuid, enabled) VALUES (?, ?)")) {
+                statement.setString(1, playerId.toString());
+                statement.setInt(2, enabled ? 1 : 0);
+                statement.executeUpdate();
             }
         });
     }
 
-    public void flushPendingWrites() throws SQLException {
+    public CompletableFuture<Void> setAutoPackEnabledAsync(
+            final UUID playerId,
+            final boolean enabled
+    ) {
+        return submitWrite(new WriteKey(playerId, "auto-pack preference"),
+                () -> setAutoPackEnabled(playerId, enabled));
+    }
+
+    // The future reports the first attempt. Failed values stay queued for retry while enabled.
+    private synchronized CompletableFuture<Void> submitWrite(final WriteKey key, final SqlWrite write) {
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        outstandingWrites.add(result);
         try {
-            Future<?> barrier = writeExecutor.submit(() -> {
-                // Barrier task so callers can wait for earlier writes to finish.
+            writeExecutor.execute(() -> {
+                try {
+                    write.run();
+                    if (failedWrites.remove(key) != null) {
+                        logRecoveredWrite(key);
+                    }
+                    result.complete(null);
+                } catch (SQLException | RuntimeException ex) {
+                    failedWrites.put(key, write);
+                    plugin.getLogger().log(Level.WARNING, "Could not save " + key.setting() + " for player "
+                            + key.playerId() + ". The latest change remains active and will be retried.", ex);
+                    result.completeExceptionally(ex);
+                } finally {
+                    outstandingWrites.remove(result);
+                }
             });
-            barrier.get();
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
-            throw new SQLException("Interrupted while waiting for pending SQLite writes to finish.", ex);
-        } catch (ExecutionException ex) {
-            throw new SQLException("Failed while waiting for pending SQLite writes to finish.", ex.getCause());
+        } catch (RejectedExecutionException ex) {
+            outstandingWrites.remove(result);
+            plugin.getLogger().log(Level.SEVERE, "SQLite writer is closed. Could not queue " + key.setting()
+                    + " for player " + key.playerId() + ".", ex);
+            result.completeExceptionally(ex);
+        }
+        return result;
+    }
+
+    private void retryFailedWrites() {
+        var entries = failedWrites.entrySet().iterator();
+        while (!Thread.currentThread().isInterrupted() && entries.hasNext()) {
+            var entry = entries.next();
+            try {
+                entry.getValue().run();
+                entries.remove();
+                logRecoveredWrite(entry.getKey());
+            } catch (SQLException | RuntimeException ex) {
+                // The write already logged a failure. Keep it pending until storage recovers.
+            }
         }
     }
 
+    private void logRecoveredWrite(final WriteKey key) {
+        plugin.getLogger().info("Saved pending " + key.setting() + " for player " + key.playerId() + ".");
+    }
+
     public void shutdown() {
-        writeExecutor.shutdown();
+        Future<Integer> finalRetry = beginShutdown();
+        if (finalRetry == null) {
+            return;
+        }
         try {
-            if (!writeExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                writeExecutor.shutdownNow();
+            int unsaved = finalRetry.get(10, TimeUnit.SECONDS);
+            if (unsaved != 0) {
+                plugin.getLogger().severe("SQLite storage is still unavailable at shutdown. "
+                        + unsaved + " player setting change(s) were not saved.");
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            writeExecutor.shutdownNow();
+            abortShutdown(finalRetry, ex);
+        } catch (ExecutionException | TimeoutException ex) {
+            abortShutdown(finalRetry, ex);
+        }
+    }
+
+    private synchronized Future<Integer> beginShutdown() {
+        if (writeExecutor.isShutdown()) {
+            return null;
+        }
+        Future<Integer> finalRetry = writeExecutor.submit(() -> {
+            retryFailedWrites();
+            return failedWrites.size();
+        });
+        writeExecutor.shutdown();
+        return finalRetry;
+    }
+
+    private void abortShutdown(final Future<Integer> finalRetry, final Exception failure) {
+        finalRetry.cancel(true);
+        writeExecutor.shutdownNow();
+        outstandingWrites.forEach(result -> result.completeExceptionally(failure));
+        outstandingWrites.clear();
+        plugin.getLogger().log(Level.SEVERE, "Could not finish saving player settings at shutdown.", failure);
+    }
+
+    private void writeTransaction(final SqlTransaction write) throws SQLException {
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                write.run(connection);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new SQLException("SQLite write interrupted before commit.");
+                }
+                connection.commit();
+            } catch (SQLException | RuntimeException ex) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackFailure) {
+                    ex.addSuppressed(rollbackFailure);
+                }
+                throw ex;
+            }
         }
     }
 
     private Connection openConnection() throws SQLException {
         Connection connection = DriverManager.getConnection("jdbc:sqlite:" + databaseFile.getAbsolutePath());
-        try (Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA busy_timeout = 5000");
-            statement.execute("PRAGMA foreign_keys = ON");
+        try {
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("PRAGMA busy_timeout = 5000");
+                statement.execute("PRAGMA foreign_keys = ON");
+            }
+            return connection;
+        } catch (SQLException | RuntimeException ex) {
+            try {
+                connection.close();
+            } catch (SQLException closeFailure) {
+                ex.addSuppressed(closeFailure);
+            }
+            throw ex;
         }
-        return connection;
     }
 
     private void ensureDataDirectoryExists() throws SQLException {
@@ -304,19 +354,15 @@ public final class PlayerExclusionStore {
         }
     }
 
-    private void deletePersistentExclusion(
-            final Connection connection,
-            final UUID playerId,
-            final Material material
-    ) throws SQLException {
-        try (
-                PreparedStatement statement = connection.prepareStatement(
-                        "DELETE FROM player_excluded_inputs WHERE player_uuid = ? AND material = ?"
-                )
-        ) {
-            statement.setString(1, playerId.toString());
-            statement.setString(2, material.name());
-            statement.executeUpdate();
-        }
+    private record WriteKey(UUID playerId, String setting) {}
+
+    @FunctionalInterface
+    private interface SqlWrite {
+        void run() throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface SqlTransaction {
+        void run(Connection connection) throws SQLException;
     }
 }

@@ -1,8 +1,10 @@
 package crosis47.minecraft.smartpack.commands;
 
+import crosis47.minecraft.smartpack.PackRule;
 import crosis47.minecraft.smartpack.SmartPack;
 import crosis47.minecraft.smartpack.compatibility.BedrockForms;
 import crosis47.minecraft.smartpack.compatibility.BedrockPlayerDetector;
+import crosis47.minecraft.smartpack.compatibility.PaperChestOpener;
 import crosis47.minecraft.smartpack.requirements.CraftingTableMode;
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.tree.LiteralCommandNode;
@@ -16,6 +18,7 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import net.kyori.adventure.translation.GlobalTranslator;
 import org.bukkit.Bukkit;
 import org.bukkit.FluidCollisionMode;
+import org.bukkit.GameMode;
 import org.bukkit.GameEvent;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -30,7 +33,6 @@ import org.bukkit.block.Chest;
 import org.bukkit.block.DoubleChest;
 import org.bukkit.block.ShulkerBox;
 import org.bukkit.command.CommandSender;
-import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
@@ -46,8 +48,9 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.DoubleChestInventory;
 import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
@@ -62,6 +65,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -73,6 +77,7 @@ import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.logging.Level;
 
 public final class PackCommand implements Listener {
 
@@ -91,18 +96,24 @@ public final class PackCommand implements Listener {
     private static final int BEDROCK_CHEST_SELECTION_TICKS = 300;
     private static final long PACK_PASS_DELAY_TICKS = 1L;
     private static final int PACK_SETTLE_TICKS = 10;
+    // An inclusive sphere at radius 8 contains at most 2,109 block positions.
+    private static final int MAX_CRAFTING_TABLE_RANGE = 8;
+    private static final double MAX_PICKUP_ESTIMATE_RADIUS = 16.0D;
+    private static final int MAX_PICKUP_ESTIMATE_ENTITIES = 256;
 
     private final SmartPack plugin;
     private final Predicate<UUID> isBedrockPlayer;
     private final BedrockForms bedrockForms;
     private final Map<UUID, Object> openSmartPackerForms = new HashMap<>();
     private final Map<UUID, Integer> pendingBedrockChestPacks = new HashMap<>();
-    private final Map<UUID, ExcludeMenuSession> excludeMenuSessions = new HashMap<>();
-    private final Set<UUID> packInProgress = new HashSet<>();
-    private final Set<UUID> pendingAutoPack = new HashSet<>();
+    private final Map<UUID, ExcludeMenuHolder> excludeMenuSessions = new HashMap<>();
+    private final Map<UUID, RunningPack> packInProgress = new HashMap<>();
+    private final Map<UUID, PendingAutoPack> pendingAutoPack = new HashMap<>();
     private final Map<UUID, Long> lastAutoPackTicks = new HashMap<>();
     private final Map<UUID, Long> lastAutoInventoryFullMessageTicks = new HashMap<>();
     private final Map<UUID, Long> smartPackerCooldownUntilTicks = new HashMap<>();
+    private PaperChestOpener paperChestOpener;
+    private boolean chestOpenUnavailable;
 
     public PackCommand(final SmartPack plugin) {
         this(plugin, new BedrockPlayerDetector(plugin)::isBedrockPlayer);
@@ -155,7 +166,11 @@ public final class PackCommand implements Listener {
                     return true;
                 }
 
-                plugin.reloadPluginConfig();
+                if (!plugin.tryReloadPluginConfig()) {
+                    sender.sendMessage("SmartPack reload failed. The previous settings are still active. "
+                            + "Check the server log for details about config.yml.");
+                    return false;
+                }
                 sender.sendMessage(getMessage(
                         "message.reload",
                         "SmartPack config reloaded."
@@ -246,7 +261,7 @@ public final class PackCommand implements Listener {
             }
         }
 
-        executePack(player, PackRequest.command(null));
+        executePack(player, PackRequest.command());
         return true;
     }
 
@@ -267,16 +282,13 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        if (!player.hasPermission("smartpack.chest")) {
-            player.sendMessage(getMessage(
-                    "message.error.no_permission",
-                    "You do not have permission to use this command."
-            ));
+        if (!hasSmartPackerPackPermission(player, true)) {
             return;
         }
 
-        Inventory chestInventory = getLookedAtChestInventory(player);
-        if (chestInventory == null) {
+        RayTraceResult hit = traceLookedAtBlock(player);
+        Block target = hit == null ? null : hit.getHitBlock();
+        if (!isChestBlock(target)) {
             player.sendMessage(getMessage(
                     "message.error.no_chest_target",
                     "Look at a chest within interaction range to pack it."
@@ -284,7 +296,52 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        executePack(player, PackRequest.command(chestInventory));
+        if (player.getGameMode() == GameMode.SPECTATOR) {
+            sendChestOpenFailedMessage(player);
+            return;
+        }
+        // Give block-interaction protections the actual target before asking Minecraft to open it.
+        PlayerInteractEvent interaction = new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK,
+                player.getInventory().getItemInMainHand(), target, hit.getHitBlockFace(), EquipmentSlot.HAND,
+                hit.getHitPosition().subtract(target.getLocation().toVector()));
+        interaction.setUseItemInHand(Event.Result.DENY);
+        interaction.callEvent();
+        if (interaction.useInteractedBlock() == Event.Result.DENY || !player.isOnline()
+                || player.getGameMode() == GameMode.SPECTATOR || !target.equals(getLookedAtBlock(player))
+                || !isChestBlock(target)) {
+            sendChestOpenFailedMessage(player);
+            return;
+        }
+        if (!hasSmartPackerPackPermission(player, true)) {
+            return;
+        }
+        if (plugin.isSmartPackerItemModeEnabled() || !isChestPackCommandEnabled()) {
+            sendChestPackDisabledMessage(player);
+            return;
+        }
+
+        InventoryView previous = player.getOpenInventory();
+        if (!openCommandChest(player, target) || player.getOpenInventory() == previous) {
+            sendChestOpenFailedMessage(player);
+            return;
+        }
+        executePack(player, PackRequest.openedChest(player.getOpenInventory(), target, true));
+    }
+
+    private boolean openCommandChest(final Player player, final Block target) {
+        if (chestOpenUnavailable) {
+            return false;
+        }
+        try {
+            if (paperChestOpener == null) {
+                paperChestOpener = new PaperChestOpener();
+            }
+            return paperChestOpener.open(player, target);
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            chestOpenUnavailable = paperChestOpener == null;
+            plugin.getLogger().log(Level.WARNING, "Could not use Paper's native chest opener.", failure);
+            return false;
+        }
     }
 
     @EventHandler(ignoreCancelled = true)
@@ -326,13 +383,14 @@ public final class PackCommand implements Listener {
         event.setCancelled(true);
 
         boolean toggleAutoPack = event.getClick().isShiftClick();
+        InventoryView clickedView = event.getView();
+        PackRequest request = !toggleAutoPack && isChestPackSmartPackerItemEnabled()
+                && isChestInventory(clickedView.getTopInventory())
+                ? PackRequest.openedChest(clickedView, null, false) : PackRequest.manual();
         Bukkit.getScheduler().runTask(plugin, () -> {
             if (!player.isOnline()) {
                 return;
             }
-            Inventory chestInventory = toggleAutoPack ? null : getOpenChestInventory(player);
-            PackRequest request = chestInventory != null && isChestPackSmartPackerItemEnabled()
-                    ? PackRequest.chest(chestInventory) : PackRequest.manual();
             useSmartPacker(player, toggleAutoPack, request);
         });
     }
@@ -392,13 +450,12 @@ public final class PackCommand implements Listener {
             return;
         }
         InventoryView currentView = player.getOpenInventory();
-        Inventory inventory = currentView.getTopInventory();
         if (event.useInteractedBlock() == Event.Result.DENY || currentView == previousView
-                || !isOpenedChestAt(inventory, clicked)) {
+                || !isOpenedChestAt(currentView.getTopInventory(), clicked)) {
             player.sendMessage(getMessage("message.error.bedrock_chest_open_failed", "You must be able to open the chest to pack it."));
             return;
         }
-        useSmartPacker(player, false, PackRequest.openedChest(inventory));
+        useSmartPacker(player, false, PackRequest.openedChest(currentView, clicked, false));
     }
 
     private boolean isOpenedChestAt(final Inventory inventory, final Block block) {
@@ -410,7 +467,7 @@ public final class PackCommand implements Listener {
     }
 
     private boolean isChestHalfAt(final InventoryHolder holder, final Block block) {
-        return holder instanceof Chest chest && chest.getBlock().equals(block);
+        return holder instanceof Chest chest && chest.isPlaced() && chest.getBlock().equals(block);
     }
 
     private boolean canUseBedrockSmartPacker(final Player player) {
@@ -554,7 +611,9 @@ public final class PackCommand implements Listener {
             toggleAutoPackFromSmartPackerItem(player);
             return;
         }
-        if (hasSmartPackerPackPermission(player, request.chestTarget()) && tryStartSmartPackerCooldown(player, true)) {
+        boolean authorized = request.chestTarget()
+                ? isAuthorizedChestRequest(player, request) : hasSmartPackerPackPermission(player, false);
+        if (authorized && tryStartSmartPackerCooldown(player, true)) {
             executePack(player, request);
         }
     }
@@ -589,12 +648,16 @@ public final class PackCommand implements Listener {
         ));
     }
 
-    private Inventory getLookedAtChestInventory(final Player player) {
-        return getChestBlockInventory(getLookedAtBlock(player));
+    private void sendChestOpenFailedMessage(final Player player) {
+        player.sendMessage(getMessage("message.error.chest_open_failed", "You must be able to open the chest to pack it."));
+    }
+
+    private RayTraceResult traceLookedAtBlock(final Player player) {
+        return player.rayTraceBlocks(getBlockInteractionRange(player), FluidCollisionMode.NEVER);
     }
 
     private Block getLookedAtBlock(final Player player) {
-        RayTraceResult result = player.rayTraceBlocks(getBlockInteractionRange(player), FluidCollisionMode.NEVER);
+        RayTraceResult result = traceLookedAtBlock(player);
         return result == null ? null : result.getHitBlock();
     }
 
@@ -607,35 +670,55 @@ public final class PackCommand implements Listener {
         return Math.max(0.1D, range.getValue());
     }
 
-    private Inventory getOpenChestInventory(final Player player) {
-        Inventory inventory = player.getOpenInventory().getTopInventory();
-        return isChestInventory(inventory) ? inventory : null;
+    private boolean isChestInventory(final Inventory inventory) {
+        InventoryHolder holder = inventory.getHolder();
+        return holder instanceof Chest || holder instanceof DoubleChest;
     }
 
-    private boolean isChestInventory(final Inventory inventory) {
-        if (inventory == null) {
+    private boolean isAuthorizedChestRequest(final Player player, final PackRequest request) {
+        if (!hasSmartPackerPackPermission(player, true)) {
             return false;
         }
-
-        InventoryHolder holder = inventory.getHolder();
-        if (holder instanceof Chest || holder instanceof DoubleChest) {
-            return true;
+        if (request.fromCommand() ? plugin.isSmartPackerItemModeEnabled() || !isChestPackCommandEnabled()
+                : !plugin.isSmartPackerItemModeEnabled() || !isChestPackSmartPackerItemEnabled()) {
+            sendChestPackDisabledMessage(player);
+            return false;
         }
-
-        Location location = inventory.getLocation();
-        return location != null && getChestBlockInventory(location.getBlock()) != null;
+        if (!request.fromCommand() && !plugin.hasSmartPackerItem(player.getInventory().getStorageContents())) {
+            player.sendMessage(getMessage("message.error.smart_packer_item_required",
+                    "You must have a Smart Packer in your inventory to use this command."));
+            return false;
+        }
+        InventoryView view = request.chestView();
+        Inventory inventory = view.getTopInventory();
+        Block target = request.chestBlock();
+        if (!player.isOnline() || !player.isConnected() || player.getGameMode() == GameMode.SPECTATOR
+                || view.getPlayer() != player || player.getOpenInventory() != view
+                || (target != null && !isOpenedChestAt(inventory, target))
+                || (request.fromCommand() && !target.equals(getLookedAtBlock(player)))
+                || !isLiveChestInventory(player, inventory)) {
+            sendChestOpenFailedMessage(player);
+            return false;
+        }
+        return true;
     }
 
-    private Inventory getChestBlockInventory(final Block block) {
-        if (!isChestBlock(block)) {
-            return null;
+    private boolean isLiveChestInventory(final Player player, final Inventory inventory) {
+        InventoryHolder holder = inventory.getHolder();
+        if (holder instanceof Chest chest && chest.isPlaced() && chest.getWorld().equals(player.getWorld())) {
+            return chest.getBlock().getState(false) instanceof Chest current
+                    && inventory.equals(current.getInventory());
         }
-
-        if (!(block.getState() instanceof Chest chest)) {
-            return null;
+        if (inventory instanceof DoubleChestInventory doubleInventory && holder instanceof DoubleChest doubleChest
+                && doubleChest.getLeftSide() instanceof Chest left && left.isPlaced()
+                && left.getWorld().equals(player.getWorld())
+                && left.getBlock().getState(false) instanceof Chest current
+                && current.getInventory() instanceof DoubleChestInventory currentDouble) {
+            // Compare both backing block entities. The combined inventory wrapper is recreated on lookup.
+            return doubleInventory.getLeftSide().equals(currentDouble.getLeftSide())
+                    && doubleInventory.getRightSide().equals(currentDouble.getRightSide());
         }
-
-        return chest.getInventory();
+        return false;
     }
 
     private boolean isChestBlock(final Block block) {
@@ -681,12 +764,7 @@ public final class PackCommand implements Listener {
         }
 
         long remainingTicks = cooldownUntilTick - Bukkit.getCurrentTick();
-        if (remainingTicks <= 0L) {
-            smartPackerCooldownUntilTicks.remove(playerId);
-            return 0L;
-        }
-
-        return remainingTicks;
+        return Math.max(0L, remainingTicks);
     }
 
     private void refreshSmartPackerCooldownTooltips() {
@@ -749,9 +827,10 @@ public final class PackCommand implements Listener {
         }
 
         ItemStack cursorItem = player.getItemOnCursor();
-        if (plugin.isSmartPackerItem(cursorItem)) {
-            updated |= plugin.updateSmartPackerItemLore(cursorItem, remainingTicks, bedrock, autoPackEnabled);
+        if (plugin.isSmartPackerItem(cursorItem)
+                && plugin.updateSmartPackerItemLore(cursorItem, remainingTicks, bedrock, autoPackEnabled)) {
             player.setItemOnCursor(cursorItem);
+            updated = true;
         }
 
         if (updated) {
@@ -804,13 +883,8 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        ExcludeMenuSession session = excludeMenuSessions.remove(holder.playerId());
-        if (session == null) {
-            return;
-        }
-
         if (event.getPlayer() instanceof Player player) {
-            applyExcludeMenuChanges(player, session);
+            finishExcludeMenu(player, holder, true);
         }
     }
 
@@ -861,100 +935,123 @@ public final class PackCommand implements Listener {
     @EventHandler
     public void onPlayerQuit(final PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
+        ExcludeMenuHolder holder = excludeMenuSessions.get(playerId);
+        if (holder != null) {
+            finishExcludeMenu(event.getPlayer(), holder, true);
+        }
         openSmartPackerForms.remove(playerId);
         pendingBedrockChestPacks.remove(playerId);
-        pendingAutoPack.remove(playerId);
+        pendingAutoPack.computeIfPresent(playerId, (id, pending) -> pending.player == event.getPlayer() ? null : pending);
+        packInProgress.computeIfPresent(playerId, (id, running) -> running.player() == event.getPlayer() ? null : running);
         lastAutoPackTicks.remove(playerId);
         lastAutoInventoryFullMessageTicks.remove(playerId);
-        smartPackerCooldownUntilTicks.remove(playerId);
     }
 
     public void executePack(final Player player) {
         executePack(player, PackRequest.manual());
     }
 
-    public void executeAutoPack(final Player player) {
-        executePack(player, PackRequest.auto());
+    private void executePack(final Player player, final PackRequest request) {
+        startPack(new RunningPack(player, request, new PackExecution(), null), null);
     }
 
-    private void executePack(final Player player, final PackRequest request) {
+    private void startPack(final RunningPack running, final CraftingRequirementState initialCraftingState) {
+        Player player = running.player();
         UUID playerId = player.getUniqueId();
-
-        if (!packInProgress.add(playerId)) {
-            if (!request.automatic()) {
+        if (!isActiveSession(player)) {
+            return;
+        }
+        if (packInProgress.putIfAbsent(playerId, running) != null) {
+            if (!running.request().automatic()) {
                 player.sendMessage(Component.text("SmartPack is already running.", NamedTextColor.YELLOW));
             }
             return;
         }
-
-        continuePackExecution(playerId, new PackExecution(), request);
+        if (running.request().automatic()) {
+            lastAutoPackTicks.put(playerId, (long) Bukkit.getCurrentTick());
+        }
+        continuePackExecution(running, initialCraftingState);
     }
 
-    private void continuePackExecution(
-            final UUID playerId,
-            final PackExecution execution,
-            final PackRequest request
-    ) {
-        Player player = Bukkit.getPlayer(playerId);
-        if (player == null || !player.isOnline()) {
-            cleanupPackExecution(playerId);
+    private boolean isActiveSession(final Player player) {
+        return player.isOnline() && player.isConnected();
+    }
+
+    private void continuePackExecution(final RunningPack running, final CraftingRequirementState initialCraftingState) {
+        Player player = running.player();
+        UUID playerId = player.getUniqueId();
+        if (packInProgress.get(playerId) != running) {
+            return;
+        }
+        if (!isActiveSession(player)) {
+            cleanupPackExecution(running);
             return;
         }
 
+        PackRequest request = running.request();
+        PackExecution execution = running.execution();
         try {
-            CraftingRequirementState craftingState = getCraftingRequirementState(player);
+            if (request.chestTarget() && !isAuthorizedChestRequest(player, request)) {
+                cleanupPackExecution(running);
+                return;
+            }
+
+            // The first automatic pass can use the state checked by the queue in this callback.
+            CraftingRequirementState craftingState = initialCraftingState != null
+                    ? initialCraftingState : getCraftingRequirementState(player);
+            if (running.auto() != null && initialCraftingState == null && !canRunAutoPack(running.auto(), craftingState)) {
+                cleanupPackExecution(running);
+                return;
+            }
             if (!craftingState.valid()) {
                 if (!request.automatic()) {
                     player.sendMessage(craftingState.failureMessage());
                 }
-                cleanupPackExecution(playerId);
+                cleanupPackExecution(running);
                 return;
             }
 
             boolean checkForPackNoise = request.fromCommand() && !execution.packedRecipeWithoutSmallRecipeBypass
                     && !craftingState.hasNearbyTable()
                     && plugin.getConfig().getBoolean("activation.noise_without_crafting_table", false);
+            PendingAutoPack pending = pendingAutoPack.get(playerId);
             PackResult result = pack(player, request.targetInventory(player), craftingState, execution, request);
+            if (!request.chestTarget() && pending != null && pending.player == player && pending.ready
+                    && !result.blockedByCraftingRequirement()
+                    && (execution.nextRunExclusions == null || execution.nextRunExclusions.isEmpty())
+                    && canRunAutoPack(pending, craftingState)) {
+                // This pass sees the inventory after the trigger's delay has elapsed.
+                pendingAutoPack.remove(playerId, pending);
+            }
             execution.merge(result);
 
             if (checkForPackNoise && execution.packedRecipeWithoutSmallRecipeBypass) {
                 playPackNoiseIfAwayFromCraftingTable(player);
             }
 
-            if (!request.settleInventory()) {
-                finishPackExecution(player, craftingState, execution, result, request);
-                return;
-            }
-
-            if (result.totalProduced() > 0 || result.inventoryChangedDuringRun()) {
-                execution.resetSettleTicks();
-                scheduleNextPackExecution(playerId, execution, request);
-                return;
-            }
-
-            if (execution.shouldWaitForInventoryToSettle()) {
-                execution.consumeSettleTick();
-                scheduleNextPackExecution(playerId, execution, request);
-                return;
+            if (request.settleInventory()) {
+                if (result.packedItems() || result.inventoryChangedDuringRun()) {
+                    execution.resetSettleTicks();
+                    scheduleNextPackExecution(running);
+                    return;
+                }
+                if (execution.shouldWaitForInventoryToSettle()) {
+                    execution.consumeSettleTick();
+                    scheduleNextPackExecution(running);
+                    return;
+                }
             }
 
             finishPackExecution(player, craftingState, execution, result, request);
+            cleanupPackExecution(running);
         } catch (RuntimeException exception) {
-            cleanupPackExecution(playerId);
+            cleanupPackExecution(running);
             throw exception;
         }
     }
 
-    private void scheduleNextPackExecution(
-            final UUID playerId,
-            final PackExecution execution,
-            final PackRequest request
-    ) {
-        Bukkit.getScheduler().runTaskLater(
-                plugin,
-                () -> continuePackExecution(playerId, execution, request),
-                PACK_PASS_DELAY_TICKS
-        );
+    private void scheduleNextPackExecution(final RunningPack running) {
+        Bukkit.getScheduler().runTaskLater(plugin, () -> continuePackExecution(running, null), PACK_PASS_DELAY_TICKS);
     }
 
     private void finishPackExecution(
@@ -964,107 +1061,143 @@ public final class PackCommand implements Listener {
             final PackResult finalResult,
             final PackRequest request
     ) {
-        try {
-            if (request.automatic()) {
-                sendAutoPackFeedback(player, execution, finalResult);
-                return;
-            }
+        if (request.automatic()) {
+            sendAutoPackFeedback(player, execution, finalResult);
+            return;
+        }
 
-            if (!execution.hasSuccessfulConversions()) {
-                if (finalResult.totalAdditionalSlotsNeeded() > 0) {
-                    sendInventoryFullMessages(player, finalResult.inventoryFailures());
-                    sendInventoryFullSummary(player, finalResult.totalAdditionalSlotsNeeded());
-                    sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
-                    return;
-                }
-
-                if (execution.blockedByCraftingRequirement) {
-                    player.sendMessage(buildCraftingRequirementFailureMessage(craftingState));
-                    sendCraftingTableInventoryHint(player, craftingState);
-                    sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
-                    return;
-                }
-
-                if (!execution.hadValidAttempt) {
-                    String messagePath = request.chestTarget()
-                            ? "message.error.chest_nothing_to_pack"
-                            : "message.error.nothing_to_pack";
-                    String fallback = request.chestTarget()
-                            ? "Chest does not have any valid materials to pack."
-                            : "You do not have any valid materials to pack.";
-                    String message = getMessage(
-                            messagePath,
-                            fallback
-                    );
-                    player.sendMessage(message);
-                }
-
+        if (!execution.hasSuccessfulConversions()) {
+            if (!finalResult.inventoryFailures().isEmpty()) {
+                sendInventoryFullFeedback(player, finalResult);
                 sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
                 return;
             }
 
-            Map<Material, OriginSummary> originSummaries = execution.buildOriginSummaries();
-            sendPackListMessages(player, originSummaries);
-
-            int totalInputCount = countOriginSummaryInputs(originSummaries);
-            int totalOutputCount = countOriginSummaryOutputs(originSummaries);
-            String packedItems = formatMaterialTotals(buildCombinedOriginTotals(originSummaries));
-
-            String message = buildPackSummaryMessage(totalInputCount, totalOutputCount, packedItems);
-
-            player.sendMessage(message);
-
-            if (execution.usedSmallRecipeBypass && execution.blockedByCraftingRequirement) {
-                String hint = getMessage(
-                        "message.info.more_available_at_crafting_table",
-                        "More materials can be packed at a crafting table."
-                );
-                player.sendMessage(hint);
+            if (execution.blockedByCraftingRequirement) {
+                player.sendMessage(buildCraftingRequirementFailureMessage(craftingState));
                 sendCraftingTableInventoryHint(player, craftingState);
+                sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
+                return;
             }
 
-            if (finalResult.totalAdditionalSlotsNeeded() > 0) {
-                sendInventoryFullMessages(player, finalResult.inventoryFailures());
-                sendInventoryFullSummary(player, finalResult.totalAdditionalSlotsNeeded());
+            if (!execution.hadValidAttempt) {
+                String messagePath = request.chestTarget()
+                        ? "message.error.chest_nothing_to_pack"
+                        : "message.error.nothing_to_pack";
+                String fallback = request.chestTarget()
+                        ? "Chest does not have any valid materials to pack."
+                        : "You do not have any valid materials to pack.";
+                String message = getMessage(
+                        messagePath,
+                        fallback
+                );
+                player.sendMessage(message);
             }
 
             sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
-        } finally {
-            cleanupPackExecution(player.getUniqueId());
+            return;
+        }
+
+        Map<Material, OriginSummary> originSummaries = execution.buildOriginSummaries();
+        sendPackListMessages(player, originSummaries);
+
+        int totalInputCount = countOriginSummaryInputs(originSummaries);
+        int totalOutputCount = countOriginSummaryOutputs(originSummaries);
+        String packedItems = formatMaterialTotals(buildCombinedOriginTotals(originSummaries));
+
+        String message = buildPackSummaryMessage(totalInputCount, totalOutputCount, packedItems);
+
+        player.sendMessage(message);
+
+        if (execution.usedSmallRecipeBypass && execution.blockedByCraftingRequirement) {
+            String hint = getMessage(
+                    "message.info.more_available_at_crafting_table",
+                    "More materials can be packed at a crafting table."
+            );
+            player.sendMessage(hint);
+            sendCraftingTableInventoryHint(player, craftingState);
+        }
+
+        if (!finalResult.inventoryFailures().isEmpty()) {
+            sendInventoryFullFeedback(player, finalResult);
+        }
+
+        sendSkippedExcludedMaterialsMessage(player, finalResult.skippedMaterials());
+    }
+
+    private void cleanupPackExecution(final RunningPack running) {
+        UUID playerId = running.player().getUniqueId();
+        if (!packInProgress.remove(playerId, running)) {
+            return;
+        }
+        PendingAutoPack pending = pendingAutoPack.get(playerId);
+        if (pending != null && pending.player == running.player() && pending.ready) {
+            // Give the completed run back its stack before attempting the single deferred request.
+            Bukkit.getScheduler().runTask(plugin, () -> runQueuedAutoPack(pending));
         }
     }
 
-    private void cleanupPackExecution(final UUID playerId) {
-        packInProgress.remove(playerId);
-        plugin.clearAllPackInputsExcludedNextRun(playerId);
-    }
-
     private void queueAutoPack(final Player player, final AutoPackTrigger trigger) {
-        if (player == null || !isAutoPackTriggerEnabled(trigger) || !canAutoPack(player)) {
+        if (player == null || !isActiveSession(player) || !isAutoPackTriggerEnabled(trigger) || !canAutoPack(player)) {
             return;
         }
 
         UUID playerId = player.getUniqueId();
-        if (!pendingAutoPack.add(playerId)) {
+        PendingAutoPack pending = pendingAutoPack.get(playerId);
+        if (pending != null && pending.player == player) {
+            pending.triggers.add(trigger);
             return;
         }
 
+        PendingAutoPack queued = new PendingAutoPack(player, trigger);
+        pendingAutoPack.put(playerId, queued);
         long delayTicks = Math.max(1L, plugin.getConfig().getLong("auto_pack.delay_ticks", 2L));
         Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            pendingAutoPack.remove(playerId);
-
-            Player onlinePlayer = Bukkit.getPlayer(playerId);
-            if (onlinePlayer == null || !onlinePlayer.isOnline() || !canAutoPack(onlinePlayer)) {
-                return;
-            }
-
-            if (isAutoPackCoolingDown(playerId)) {
-                return;
-            }
-
-            markAutoPackRun(playerId);
-            executeAutoPack(onlinePlayer);
+            queued.ready = true;
+            runQueuedAutoPack(queued);
         }, delayTicks);
+    }
+
+    private void runQueuedAutoPack(final PendingAutoPack pending) {
+        UUID playerId = pending.player.getUniqueId();
+        if (pendingAutoPack.get(playerId) != pending) {
+            return;
+        }
+        if (!isActiveSession(pending.player)) {
+            pendingAutoPack.remove(playerId, pending);
+            return;
+        }
+        CraftingRequirementState craftingState = getCraftingRequirementState(pending.player);
+        if (!canRunAutoPack(pending, craftingState)) {
+            pendingAutoPack.remove(playerId, pending);
+            return;
+        }
+        if (packInProgress.containsKey(playerId)) {
+            pending.waitedForPack = true;
+            return;
+        }
+        long cooldownRemaining = getRemainingAutoPackCooldownTicks(playerId);
+        if (cooldownRemaining > 0 && pending.waitedForPack && !pending.waitedForCooldown) {
+            pending.waitedForCooldown = true;
+            pending.ready = false;
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                pending.ready = true;
+                runQueuedAutoPack(pending);
+            }, cooldownRemaining);
+            return;
+        }
+        pendingAutoPack.remove(playerId, pending);
+        if (cooldownRemaining == 0) {
+            startPack(new RunningPack(pending.player, PackRequest.auto(), new PackExecution(), pending), craftingState);
+        }
+    }
+
+    private boolean canRunAutoPack(final PendingAutoPack pending, final CraftingRequirementState craftingState) {
+        return canAutoPack(pending.player) && pending.triggers.stream().anyMatch(trigger ->
+                isAutoPackTriggerEnabled(trigger) && switch (trigger) {
+                    case CRAFTING_TABLE_PLACE, CRAFTING_TABLE_NEARBY -> craftingState.hasNearbyTable();
+                    case PICKUP, JOIN -> true;
+                });
     }
 
     private boolean isAutoPackTriggerEnabled(final AutoPackTrigger trigger) {
@@ -1218,19 +1351,15 @@ public final class PackCommand implements Listener {
         player.sendMessage(getMessage(messagePath, fallback));
     }
 
-    private boolean isAutoPackCoolingDown(final UUID playerId) {
+    private long getRemainingAutoPackCooldownTicks(final UUID playerId) {
         long cooldownTicks = Math.max(0L, plugin.getConfig().getLong("auto_pack.cooldown_ticks", 10L));
         if (cooldownTicks <= 0L) {
-            return false;
+            return 0L;
         }
 
         long currentTick = Bukkit.getCurrentTick();
         Long lastRunTick = lastAutoPackTicks.get(playerId);
-        return lastRunTick != null && currentTick - lastRunTick < cooldownTicks;
-    }
-
-    private void markAutoPackRun(final UUID playerId) {
-        lastAutoPackTicks.put(playerId, (long) Bukkit.getCurrentTick());
+        return lastRunTick == null ? 0L : Math.max(0L, cooldownTicks - (currentTick - lastRunTick));
     }
 
     private CraftingRequirementState getCraftingRequirementState(final Player player) {
@@ -1306,7 +1435,7 @@ public final class PackCommand implements Listener {
     }
 
     private int getCraftingTableRange() {
-        return Math.max(0, plugin.getConfig().getInt("requirements.crafting_table_range", 5));
+        return Math.clamp(plugin.getConfig().getInt("requirements.crafting_table_range", 5), 0, MAX_CRAFTING_TABLE_RANGE);
     }
 
     private void playPackNoiseIfAwayFromCraftingTable(final Player player) {
@@ -1398,24 +1527,37 @@ public final class PackCommand implements Listener {
         int baseX = location.getBlockX();
         int baseY = location.getBlockY();
         int baseZ = location.getBlockZ();
-
         int maxDistanceSquared = range * range;
-
-        for (int x = baseX - range; x <= baseX + range; x++) {
-            for (int y = baseY - range; y <= baseY + range; y++) {
-                for (int z = baseZ - range; z <= baseZ + range; z++) {
+        int minY = world.getMinHeight();
+        int maxY = world.getMaxHeight() - 1;
+        if (baseY + range < minY || baseY - range > maxY) {
+            return false;
+        }
+        int minX = baseX - range;
+        int maxX = baseX + range;
+        int minZ = baseZ - range;
+        int maxZ = baseZ + range;
+        for (int chunkX = minX >> 4; chunkX <= maxX >> 4; chunkX++) {
+            for (int chunkZ = minZ >> 4; chunkZ <= maxZ >> 4; chunkZ++) {
+                if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                    continue;
+                }
+                int chunkStartX = chunkX << 4;
+                int chunkStartZ = chunkZ << 4;
+                for (int x = Math.max(minX, chunkStartX); x <= Math.min(maxX, chunkStartX + 15); x++) {
                     int dx = x - baseX;
-                    int dy = y - baseY;
-                    int dz = z - baseZ;
-                    int distanceSquared = (dx * dx) + (dy * dy) + (dz * dz);
-
-                    if (distanceSquared > maxDistanceSquared) {
-                        continue;
-                    }
-
-                    Block block = world.getBlockAt(x, y, z);
-                    if (block.getType() == Material.CRAFTING_TABLE) {
-                        return true;
+                    for (int z = Math.max(minZ, chunkStartZ); z <= Math.min(maxZ, chunkStartZ + 15); z++) {
+                        int dz = z - baseZ;
+                        int remaining = maxDistanceSquared - dx * dx - dz * dz;
+                        if (remaining < 0) {
+                            continue;
+                        }
+                        int height = (int) Math.sqrt(remaining);
+                        for (int y = Math.max(minY, baseY - height); y <= Math.min(maxY, baseY + height); y++) {
+                            if (world.getBlockAt(x, y, z).getType() == Material.CRAFTING_TABLE) {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
@@ -1520,30 +1662,38 @@ public final class PackCommand implements Listener {
             final PackExecution execution,
             final PackRequest request
     ) {
-        ConfigurationSection packSection = plugin.getPackRecipes();
+        List<PackRule> rules = plugin.getEffectivePackRules();
+        UUID playerId = player.getUniqueId();
+        if (execution.nextRunExclusions == null) {
+            execution.nextRunExclusions = plugin.consumePackInputsExcludedNextRun(playerId);
+        }
+        Predicate<Material> excluded = input -> plugin.isPackInputExcluded(playerId, input)
+                || execution.nextRunExclusions.contains(input);
 
         execution.syncTrackedInventory(
                 countContentsByMaterial(inventory.getStorageContents()),
-                collectTrackableInputMaterials(player.getUniqueId(), packSection)
+                collectTrackableInputMaterials(rules, excluded)
         );
 
-        int totalProduced = 0;
+        boolean packedItems = false;
         boolean hadValidAttempt = false;
         boolean blockedByCraftingRequirement = false;
         boolean usedSmallRecipeBypass = false;
         boolean inventoryChangedDuringRun = false;
 
-        while (true) {
+        // A successful rule consumes every complete batch. It can run again only after an
+        // upstream success. With one outgoing edge per material, N rules admit at most N(N+1)/2 successes.
+        long maxPasses = (long) rules.size() * (rules.size() + 1L) / 2;
+        for (long pass = 0; pass < maxPasses; pass++) {
             PassResult passResult = runPackPass(
-                    player,
                     inventory,
-                    packSection,
+                    rules,
                     craftingState,
                     execution,
-                    request
+                    excluded
             );
 
-            totalProduced += passResult.produced();
+            packedItems |= passResult.madeAnyChange();
             hadValidAttempt |= passResult.hadValidAttempt();
             blockedByCraftingRequirement |= passResult.blockedByCraftingRequirement();
             usedSmallRecipeBypass |= passResult.usedSmallRecipeBypass();
@@ -1556,90 +1706,52 @@ public final class PackCommand implements Listener {
 
         FailureSummary finalFailureSummary = evaluateRemainingInventoryFailures(
                 player,
-                player.getUniqueId(),
                 inventory,
-                packSection,
+                rules,
                 craftingState,
-                request.includeNearbyPickups()
+                request.includeNearbyPickups() && !request.automatic(),
+                excluded
         );
         List<SkippedMaterial> skippedMaterials = collectSkippedExcludedMaterialsForRun(
-                player.getUniqueId(),
                 inventory,
-                packSection
+                rules,
+                excluded
         );
 
         return new PackResult(
-                totalProduced,
+                packedItems,
                 hadValidAttempt,
                 blockedByCraftingRequirement,
                 usedSmallRecipeBypass,
                 inventoryChangedDuringRun,
-                finalFailureSummary.totalAdditionalSlotsNeeded(),
+                finalFailureSummary.slotsToUnblock(),
+                finalFailureSummary.nearbyPickupSlots(),
                 finalFailureSummary.failures(),
                 skippedMaterials
         );
     }
 
     private PassResult runPackPass(
-            final Player player,
             final Inventory inventory,
-            final ConfigurationSection packSection,
+            final List<PackRule> rules,
             final CraftingRequirementState craftingState,
             final PackExecution execution,
-            final PackRequest request
+            final Predicate<Material> excluded
     ) {
         Map<Material, Integer> itemCounts = countContentsByMaterial(inventory.getStorageContents());
 
-        int passProduced = 0;
         boolean hadValidAttempt = false;
         boolean madeAnyChange = false;
         boolean blockedByCraftingRequirement = false;
         boolean usedSmallRecipeBypass = false;
         boolean inventoryChangedDuringPass = false;
 
-        for (String key : packSection.getKeys(false)) {
-            ConfigurationSection rule = packSection.getConfigurationSection(key);
-            if (rule == null) {
-                plugin.getLogger().warning("Invalid pack rule section: " + key);
+        for (PackRule rule : rules) {
+            Material input = rule.input();
+            if (excluded.test(input)) {
                 continue;
             }
-
-            Material input = Material.matchMaterial(key);
-            if (input == null) {
-                plugin.getLogger().warning("Invalid input material in config: " + key);
-                continue;
-            }
-
-            if (plugin.isPackInputDisabled(input)
-                    || plugin.isPackInputExcludedForRun(player.getUniqueId(), input)) {
-                continue;
-            }
-
-            String outputName = rule.getString("output");
-            Material output = outputName == null ? null : Material.matchMaterial(outputName);
-
-            int ratioIn = rule.getInt("ratio_in");
-            int ratioOut = rule.getInt("ratio_out");
-
-            if (output == null) {
-                plugin.getLogger().warning("Invalid output material for " + key + ": " + outputName);
-                continue;
-            }
-
-            if (ratioIn <= 0 || ratioOut <= 0) {
-                String message = getMessage(
-                        "message.error.ratio_zero",
-                        "Attention: the conversion ratio of [item1] is invalid."
-                ).replace("[item1]", getItemName(input));
-
-                if (!request.automatic()) {
-                    player.sendMessage(message);
-                }
-
-                plugin.getLogger().warning("Invalid ratio for " + input + " -> " + output
-                        + " (ratio_in=" + ratioIn + ", ratio_out=" + ratioOut + ")");
-                continue;
-            }
+            int ratioIn = rule.ratioIn();
 
             int available = itemCounts.getOrDefault(input, 0);
             if (available < ratioIn) {
@@ -1653,15 +1765,7 @@ public final class PackCommand implements Listener {
                 continue;
             }
 
-            AttemptResult attempt = tryPack(
-                    player,
-                    inventory,
-                    input,
-                    output,
-                    ratioIn,
-                    ratioOut,
-                    false
-            );
+            AttemptResult attempt = tryPack(inventory, rule);
 
             if (attempt.inventoryChanged()) {
                 inventoryChangedDuringPass = true;
@@ -1670,7 +1774,6 @@ public final class PackCommand implements Listener {
             }
 
             if (attempt.produced() > 0) {
-                passProduced += attempt.produced();
                 madeAnyChange = true;
 
                 if (craftingState.qualifiesForSmallRecipeBypass(ratioIn)) {
@@ -1681,9 +1784,9 @@ public final class PackCommand implements Listener {
 
                 execution.recordSuccessfulConversion(
                         input,
-                        output,
+                        rule.output(),
                         ratioIn,
-                        ratioOut,
+                        rule.ratioOut(),
                         attempt.inputConsumed(),
                         attempt.produced()
                 );
@@ -1692,7 +1795,6 @@ public final class PackCommand implements Listener {
         }
 
         return new PassResult(
-                passProduced,
                 hadValidAttempt,
                 madeAnyChange,
                 blockedByCraftingRequirement,
@@ -1703,102 +1805,53 @@ public final class PackCommand implements Listener {
 
     private FailureSummary evaluateRemainingInventoryFailures(
             final Player player,
-            final UUID playerId,
             final Inventory inventory,
-            final ConfigurationSection packSection,
+            final List<PackRule> rules,
             final CraftingRequirementState craftingState,
-            final boolean includeNearbyPickups
+            final boolean includeNearbyPickups,
+            final Predicate<Material> excluded
     ) {
-        Map<Material, Integer> itemCounts = countContentsByMaterial(inventory.getStorageContents());
-
+        ItemStack[] contents = inventory.getStorageContents();
+        int stackLimit = inventory.getMaxStackSize();
         Map<Material, InventoryFailure> failures = new EnumMap<>(Material.class);
+        int slotsToUnblock = Integer.MAX_VALUE;
 
-        for (String key : packSection.getKeys(false)) {
-            ConfigurationSection rule = packSection.getConfigurationSection(key);
-            if (rule == null) {
+        for (PackRule rule : rules) {
+            Material input = rule.input();
+            if (excluded.test(input)
+                    || !isCraftingRequirementSatisfiedForRecipe(craftingState, rule.ratioIn())) {
                 continue;
             }
 
-            Material input = Material.matchMaterial(key);
-            if (input == null
-                    || plugin.isPackInputDisabled(input)
-                    || plugin.isPackInputExcludedForRun(playerId, input)) {
-                continue;
-            }
-
-            String outputName = rule.getString("output");
-            Material output = outputName == null ? null : Material.matchMaterial(outputName);
-            int ratioIn = rule.getInt("ratio_in");
-            int ratioOut = rule.getInt("ratio_out");
-
-            if (output == null || ratioIn <= 0 || ratioOut <= 0) {
-                continue;
-            }
-
-            int available = itemCounts.getOrDefault(input, 0);
-            if (available < ratioIn) {
-                continue;
-            }
-
-            if (!isCraftingRequirementSatisfiedForRecipe(craftingState, ratioIn)) {
-                continue;
-            }
-
-            AttemptResult attempt = tryPack(
-                    null,
-                    inventory,
-                    input,
-                    output,
-                    ratioIn,
-                    ratioOut,
-                    false
-            );
-
-            if (attempt.additionalSlotsNeeded() > 0) {
-                int crafts = available / ratioIn;
-                int toProduce = crafts * ratioOut;
-                int leftoverInput = available - (crafts * ratioIn);
-
-                InventoryFailure failure = new InventoryFailure(
-                        available,
-                        input,
-                        toProduce,
-                        output,
-                        leftoverInput,
-                        attempt.additionalSlotsNeeded()
-                );
-
-                failures.put(input, failure);
+            PackingPlan plan = simulatePacking(contents, stackLimit, rule);
+            if (plan.additionalSlotsNeeded() > 0) {
+                slotsToUnblock = Math.min(slotsToUnblock, plan.additionalSlotsNeeded());
+                failures.put(input, new InventoryFailure(plan.availableInput(), input, plan.outputProduced(),
+                        rule.output(), plan.availableInput() - plan.inputConsumed()));
             }
         }
 
-        int totalAdditionalSlotsNeeded = failures.isEmpty()
-                ? 0
-                : estimateAdditionalSlotsNeededForPackedState(
-                        player,
-                        playerId,
-                        cloneContents(inventory.getStorageContents()),
-                        packSection,
-                        craftingState,
-                        includeNearbyPickups
-                );
+        if (failures.isEmpty()) {
+            return new FailureSummary(0, 0, failures);
+        }
 
-        return new FailureSummary(totalAdditionalSlotsNeeded, failures);
+        int pickupSlots = includeNearbyPickups
+                ? estimateNearbyPickupSlots(player, contents, stackLimit, rules, craftingState, excluded)
+                : 0;
+        return new FailureSummary(slotsToUnblock, pickupSlots, failures);
     }
 
     private List<SkippedMaterial> collectSkippedExcludedMaterialsForRun(
-            final UUID playerId,
             final Inventory inventory,
-            final ConfigurationSection packSection
+            final List<PackRule> rules,
+            final Predicate<Material> excluded
     ) {
         Map<Material, Integer> itemCounts = countContentsByMaterial(inventory.getStorageContents());
 
         List<SkippedMaterial> skippedMaterials = new ArrayList<>();
-        for (String key : packSection.getKeys(false)) {
-            Material input = Material.matchMaterial(key);
-            if (input == null
-                    || plugin.isPackInputDisabled(input)
-                    || !plugin.isPackInputExcludedForRun(playerId, input)) {
+        for (PackRule rule : rules) {
+            Material input = rule.input();
+            if (!excluded.test(input)) {
                 continue;
             }
 
@@ -1814,62 +1867,73 @@ public final class PackCommand implements Listener {
         return skippedMaterials;
     }
 
-    private AttemptResult tryPack(
-            final Player player,
-            final Inventory inventory,
-            final Material input,
-            final Material output,
-            final int ratioIn,
-            final int ratioOut,
-            final boolean sendInventoryFullMessages
+    private AttemptResult tryPack(final Inventory inventory, final PackRule rule) {
+        ItemStack[] source = cloneContents(inventory.getStorageContents());
+        int stackLimit = inventory.getMaxStackSize();
+        PackingPlan plan = simulatePacking(source, stackLimit, rule);
+        if (plan.packedContents() == null) {
+            return new AttemptResult(0, 0, false);
+        }
+
+        if (inventory.getMaxStackSize() != stackLimit || !storageContentsMatch(source, inventory.getStorageContents())) {
+            return new AttemptResult(0, 0, true);
+        }
+
+        inventory.setStorageContents(plan.packedContents());
+        return new AttemptResult((int) plan.outputProduced(), (int) plan.inputConsumed(), false);
+    }
+
+    private static PackingPlan simulatePacking(
+            final ItemStack[] source, final int inventoryStackLimit, final PackRule rule
     ) {
-        ItemStack[] liveContents = cloneContents(inventory.getStorageContents());
-        int availableInput = countMaterial(liveContents, input);
-        int crafts = availableInput / ratioIn;
-        if (crafts <= 0) {
-            return new AttemptResult(0, 0, 0, 0, false);
+        ItemStack plainInput = ItemStack.of(rule.input());
+        long availableInput = countMatchingItems(source, plainInput);
+        long crafts = availableInput / rule.ratioIn();
+        if (crafts == 0) {
+            return new PackingPlan(availableInput, 0, 0, 0, null);
         }
 
-        int toConsume = crafts * ratioIn;
-        int toProduce = crafts * ratioOut;
-        int leftoverInput = availableInput - toConsume;
-
-        ItemStack[] simulated = cloneContents(liveContents);
-
-        boolean removed = removeFromContents(simulated, input, toConsume);
-        if (!removed) {
-            plugin.getLogger().warning("Failed to remove expected input items for " + input);
-            return new AttemptResult(0, 0, 0, 0, false);
-        }
-
-        Map<Integer, ItemStack> leftovers = addToContents(simulated, new ItemStack(output, toProduce));
-        if (!leftovers.isEmpty()) {
-            int additionalSlotsNeeded = calculateAdditionalSlotsNeeded(leftovers);
-
-            if (sendInventoryFullMessages && player != null && plugin.getConfig().getBoolean("display.list")) {
-                String fullInput = formatItemAmount(availableInput, input);
-                String result = formatPackResult(toProduce, output, leftoverInput, input);
-
-                String message = getMessage(
-                        "message.error.inventory_full",
-                        "Inventory full: [item1] → [item2]"
-                ).replace("[item1]", fullInput)
-                 .replace("[item2]", result);
-
-                message = normalizeDisplayArrows(message);
-
-                player.sendMessage(message);
+        ItemStack plainOutput = ItemStack.of(rule.output());
+        int maxStackSize = Math.max(0, Math.min(inventoryStackLimit, plainOutput.getMaxStackSize()));
+        long toConsume = crafts * rule.ratioIn();
+        long toProduce = multiplyCount(crafts, rule.ratioOut());
+        long remainingInputToConsume = toConsume;
+        long capacity = 0;
+        for (ItemStack stack : source) {
+            if (stack == null || stack.isEmpty()) {
+                capacity += maxStackSize;
+            } else if (matchesStack(stack, plainInput)) {
+                int consumed = (int) Math.min(remainingInputToConsume, stack.getAmount());
+                remainingInputToConsume -= consumed;
+                if (consumed == stack.getAmount()) {
+                    capacity += maxStackSize;
+                }
+            } else if (matchesStack(stack, plainOutput)) {
+                capacity += outputStackSpace(stack, maxStackSize);
             }
-            return new AttemptResult(0, 0, 0, additionalSlotsNeeded, false);
         }
 
-        if (!storageContentsMatch(liveContents, inventory.getStorageContents())) {
-            return new AttemptResult(0, 0, 0, 0, true);
+        int additionalSlots = slotsFor(Math.max(0, toProduce - capacity), maxStackSize);
+        if (additionalSlots > 0 || toConsume > Integer.MAX_VALUE || toProduce > Integer.MAX_VALUE) {
+            return new PackingPlan(availableInput, toConsume, toProduce, additionalSlots, null);
         }
 
-        inventory.setStorageContents(simulated);
+        ItemStack[] packed = cloneContents(source);
+        removeFromContents(packed, plainInput, (int) toConsume);
+        addToContents(packed, plainOutput, (int) toProduce, maxStackSize);
+        return new PackingPlan(availableInput, toConsume, toProduce, 0, packed);
+    }
 
-        return new AttemptResult(toProduce, toConsume, leftoverInput, 0, false);
+    private static long multiplyCount(final long crafts, final int itemsPerCraft) {
+        return crafts > Long.MAX_VALUE / itemsPerCraft ? Long.MAX_VALUE : crafts * itemsPerCraft;
+    }
+
+    private static int slotsFor(final long amount, final int maxStackSize) {
+        if (amount == 0) {
+            return 0;
+        }
+        return maxStackSize <= 0 ? Integer.MAX_VALUE
+                : (int) Math.min(Integer.MAX_VALUE, Math.ceilDiv(amount, maxStackSize));
     }
 
     private void sendInventoryFullMessages(final Player player, final Map<Material, InventoryFailure> failures) {
@@ -1973,13 +2037,20 @@ public final class PackCommand implements Listener {
                 .replace("[items]", packedItems);
     }
 
-    private void sendInventoryFullSummary(final Player player, final int totalAdditionalSlotsNeeded) {
-        String summary = getMessage(
-                "message.error.inventory_full_summary",
-                "Inventory full summary: [slots] additional slot(s) would have been needed in total."
-        ).replace("[slots]", String.valueOf(totalAdditionalSlotsNeeded));
+    private void sendInventoryFullFeedback(final Player player, final PackResult result) {
+        sendInventoryFullMessages(player, result.inventoryFailures());
+        String summary = result.inventoryFailures().size() == 1
+                ? getMessage("message.error.inventory_full_summary",
+                        "Inventory full summary: [slots] additional slot(s) needed.")
+                : getMessage("message.error.inventory_full_next",
+                        "Free [slots] slot(s) to pack at least one remaining material.");
+        player.sendMessage(summary.replace("[slots]", String.valueOf(result.slotsToUnblock())));
 
-        player.sendMessage(summary);
+        if (result.nearbyPickupSlots() > 0) {
+            String estimate = getMessage("message.error.inventory_full_pickup_estimate",
+                    "Nearby drops may take about [slots] extra slot(s) after packing.");
+            player.sendMessage(estimate.replace("[slots]", String.valueOf(result.nearbyPickupSlots())));
+        }
     }
 
     private void sendSkippedExcludedMaterialsMessage(
@@ -2008,18 +2079,17 @@ public final class PackCommand implements Listener {
             final PackExecution execution,
             final PackResult finalResult
     ) {
-        boolean inventoryFull = finalResult.totalAdditionalSlotsNeeded() > 0;
-        if (inventoryFull && plugin.getConfig().getBoolean(
+        if (!finalResult.inventoryFailures().isEmpty() && plugin.getConfig().getBoolean(
                 "auto_pack.feedback.inventory_full_actionbar",
                 true
         )) {
             if (shouldSendAutoInventoryFullMessage(player.getUniqueId())) {
-                String message = getMessage(
-                        "message.auto_pack.inventory_full_actionbar",
-                        "§6Pack blocked: need [slots] more slot(s)."
-                ).replace("[slots]", String.valueOf(finalResult.totalAdditionalSlotsNeeded()));
-
-                sendActionBar(player, message);
+                String message = finalResult.inventoryFailures().size() == 1
+                        ? getMessage("message.auto_pack.inventory_full_actionbar",
+                                "§6Pack blocked: need [slots] more slot(s).")
+                        : getMessage("message.auto_pack.inventory_full_next_actionbar",
+                                "§6Free [slots] slot(s) to pack at least one remaining material.");
+                sendActionBar(player, message.replace("[slots]", String.valueOf(finalResult.slotsToUnblock())));
             }
             return;
         }
@@ -2081,12 +2151,21 @@ public final class PackCommand implements Listener {
     }
 
     private void applyExcludeMenuChanges(final Player player, final ExcludeMenuSession session) {
-        persistPersistentExclusionsIfChanged(player, session);
+        UUID playerId = player.getUniqueId();
+        Set<Material> previousPersistent = plugin.getPackInputExcludedPersistentSnapshot(playerId);
+        Set<Material> previousNextRun = plugin.getPackInputExcludedNextRunSnapshot(playerId);
+        Set<Material> currentPersistent = mergeExcludeMenuDraft(previousPersistent, session.initialPersistent, session.persistent);
+        Set<Material> currentNextRun = mergeExcludeMenuDraft(previousNextRun, session.initialNextRun, session.nextRun);
+        if (!currentPersistent.equals(previousPersistent)) {
+            plugin.replacePackInputExcludedPersistent(playerId, currentPersistent);
+            plugin.savePackInputExcludedPersistentAsync(playerId);
+        }
+        if (!currentNextRun.equals(previousNextRun)) {
+            plugin.replacePackInputExcludedNextRun(playerId, currentNextRun);
+        }
 
-        Set<Material> currentPersistent = plugin.getPackInputExcludedPersistentSnapshot(player.getUniqueId());
-        Set<Material> currentNextRun = plugin.getPackInputExcludedNextRunSnapshot(player.getUniqueId());
-        Set<Material> materials = new HashSet<>(session.initialPersistentExclusions());
-        materials.addAll(session.initialNextRunExclusions());
+        Set<Material> materials = new HashSet<>(previousPersistent);
+        materials.addAll(previousNextRun);
         materials.addAll(currentPersistent);
         materials.addAll(currentNextRun);
         List<Material> sortedMaterials = new ArrayList<>(materials);
@@ -2095,13 +2174,13 @@ public final class PackCommand implements Listener {
         // Report only the final changes, not intermediate toggles or discarded edits.
         for (Material material : sortedMaterials) {
             boolean persistent = currentPersistent.contains(material);
-            if (persistent != session.initialPersistentExclusions().contains(material)) {
+            if (persistent != previousPersistent.contains(material)) {
                 player.sendMessage(Component.text(getItemName(material), persistent ? NamedTextColor.RED : NamedTextColor.GREEN)
                         .append(Component.text(persistent
-                                ? " is now persistently excluded from packing."
+                                ? " is now excluded from all pack runs."
                                 : " is no longer persistently excluded.", NamedTextColor.GRAY)));
             }
-            if (!persistent && currentNextRun.contains(material) != session.initialNextRunExclusions().contains(material)) {
+            if (!persistent && currentNextRun.contains(material) != previousNextRun.contains(material)) {
                 boolean nextRun = currentNextRun.contains(material);
                 player.sendMessage(Component.text(getItemName(material), nextRun ? NamedTextColor.YELLOW : NamedTextColor.GREEN)
                         .append(Component.text(nextRun
@@ -2113,265 +2192,169 @@ public final class PackCommand implements Listener {
         sendExclusionChangesAppliedMessage(player);
     }
 
-    private void persistPersistentExclusionsIfChanged(
-            final Player player,
-            final ExcludeMenuSession session
+    private static Set<Material> mergeExcludeMenuDraft(
+            final Set<Material> current,
+            final Set<Material> initial,
+            final Set<Material> draft
     ) {
-        Set<Material> currentPersistent = plugin.getPackInputExcludedPersistentSnapshot(player.getUniqueId());
-        if (currentPersistent.equals(session.initialPersistentExclusions())) {
-            return;
+        Set<Material> merged = new HashSet<>(current);
+        for (Material material : initial) {
+            if (!draft.contains(material)) {
+                merged.remove(material);
+            }
         }
-
-        plugin.savePackInputExcludedPersistentAsync(player.getUniqueId());
+        for (Material material : draft) {
+            if (!initial.contains(material)) {
+                merged.add(material);
+            }
+        }
+        return merged;
     }
 
-    private int calculateAdditionalSlotsNeeded(final Map<Integer, ItemStack> leftovers) {
-        int additionalSlotsNeeded = 0;
+    private int estimateNearbyPickupSlots(
+            final Player player,
+            final ItemStack[] contents,
+            final int inventoryStackLimit,
+            final List<PackRule> rules,
+            final CraftingRequirementState craftingState,
+            final Predicate<Material> excluded
+    ) {
+        if (player == null || !plugin.getConfig().getBoolean("inventory_full.include_nearby_pickups", true)) {
+            return 0;
+        }
 
-        for (ItemStack leftover : leftovers.values()) {
-            if (leftover == null || leftover.getType() == Material.AIR || leftover.getAmount() <= 0) {
+        double radius = Math.min(MAX_PICKUP_ESTIMATE_RADIUS,
+                plugin.getConfig().getDouble("inventory_full.pickup_radius", 2.0D));
+        if (!(radius > 0.0D)) {
+            return 0;
+        }
+
+        Map<Material, Long> pickups = new EnumMap<>(Material.class);
+        Location location = player.getLocation();
+        double radiusSquared = radius * radius;
+        long customizedSlots = 0;
+        int examined = 0;
+        for (org.bukkit.entity.Entity entity : player.getNearbyEntities(radius, radius, radius)) {
+            if (examined++ >= MAX_PICKUP_ESTIMATE_ENTITIES) {
+                break;
+            }
+            if (!(entity instanceof Item item) || !item.isValid() || item.isDead() || item.getPickupDelay() > 0
+                    || item.getLocation().distanceSquared(location) > radiusSquared) {
                 continue;
             }
-
-            int maxStackSize = Math.max(1, leftover.getMaxStackSize());
-            additionalSlotsNeeded += (int) Math.ceil((double) leftover.getAmount() / maxStackSize);
+            ItemStack stack = item.getItemStack();
+            if (stack == null || stack.isEmpty()) {
+                continue;
+            }
+            if (isPlainStack(stack)) {
+                pickups.merge(stack.getType(), (long) stack.getAmount(), Long::sum);
+            } else {
+                customizedSlots += slotsFor(stack.getAmount(), Math.min(inventoryStackLimit, stack.getMaxStackSize()));
+            }
         }
 
-        return additionalSlotsNeeded;
-    }
-
-    private int estimateAdditionalSlotsNeededForPackedState(
-            final Player player,
-            final UUID playerId,
-            final ItemStack[] simulatedContents,
-            final ConfigurationSection packSection,
-            final CraftingRequirementState craftingState,
-            final boolean includeNearbyPickups
-    ) {
-        if (simulatedContents.length == 0) {
-            return 0;
+        if (pickups.isEmpty()) {
+            return (int) Math.min(Integer.MAX_VALUE, customizedSlots);
         }
 
-        Map<Material, Long> materialCounts = countContentsByMaterialLong(simulatedContents);
-        if (includeNearbyPickups) {
-            mergeNearbyPickupMaterialCounts(player, materialCounts);
-        }
-        simulatePackedMaterialCounts(playerId, materialCounts, packSection, craftingState);
-
-        long totalSlotsNeeded = calculateTotalSlotsNeeded(materialCounts);
-        long additionalSlotsNeeded = totalSlotsNeeded - simulatedContents.length;
-        if (additionalSlotsNeeded <= 0) {
-            return 0;
-        }
-
-        return additionalSlotsNeeded >= Integer.MAX_VALUE
-                ? Integer.MAX_VALUE
-                : (int) additionalSlotsNeeded;
+        Map<Material, Long> stored = new EnumMap<>(Material.class);
+        countContentsByMaterial(contents).forEach((material, amount) -> {
+            stored.put(material, amount.longValue());
+            pickups.merge(material, amount.longValue(), Long::sum);
+        });
+        simulatePackedMaterialCounts(stored, rules, craftingState, excluded);
+        simulatePackedMaterialCounts(pickups, rules, craftingState, excluded);
+        long estimate = (long) estimatePackedSlotCount(pickups, inventoryStackLimit)
+                - estimatePackedSlotCount(stored, inventoryStackLimit) + customizedSlots;
+        return (int) Math.clamp(estimate, 0, Integer.MAX_VALUE);
     }
 
     private Map<Material, Integer> countContentsByMaterial(final ItemStack[] storage) {
         Map<Material, Integer> itemCounts = new EnumMap<>(Material.class);
         for (ItemStack item : storage) {
-            if (item == null || item.getType() == Material.AIR) {
-                continue;
+            if (item != null && !item.isEmpty() && isPlainStack(item)) {
+                itemCounts.merge(item.getType(), item.getAmount(),
+                        (existing, amount) -> existing + Math.min(amount, Integer.MAX_VALUE - existing));
             }
-
-            itemCounts.merge(item.getType(), item.getAmount(), Integer::sum);
         }
         return itemCounts;
     }
 
-    private Map<Material, Long> countContentsByMaterialLong(final ItemStack[] storage) {
-        Map<Material, Long> itemCounts = new EnumMap<>(Material.class);
-        for (ItemStack item : storage) {
-            if (item == null || item.getType() == Material.AIR || item.getAmount() <= 0) {
-                continue;
-            }
-
-            itemCounts.merge(item.getType(), (long) item.getAmount(), Long::sum);
-        }
-        return itemCounts;
+    private static boolean isPlainStack(final ItemStack stack) {
+        return matchesStack(stack, ItemStack.of(stack.getType()));
     }
 
-    private void mergeNearbyPickupMaterialCounts(
-            final Player player,
-            final Map<Material, Long> materialCounts
-    ) {
-        if (player == null || materialCounts == null) {
-            return;
-        }
-
-        if (!plugin.getConfig().getBoolean("inventory_full.include_nearby_pickups", true)) {
-            return;
-        }
-
-        double pickupRadius = Math.max(0.0D, plugin.getConfig().getDouble("inventory_full.pickup_radius", 2.0D));
-        if (pickupRadius <= 0.0D) {
-            return;
-        }
-
-        Location playerLocation = player.getLocation();
-        double maxDistanceSquared = pickupRadius * pickupRadius;
-
-        for (org.bukkit.entity.Entity entity : player.getNearbyEntities(pickupRadius, pickupRadius, pickupRadius)) {
-            if (!(entity instanceof Item itemEntity)) {
-                continue;
-            }
-
-            if (!itemEntity.isValid() || itemEntity.isDead() || itemEntity.getPickupDelay() > 0) {
-                continue;
-            }
-
-            if (itemEntity.getLocation().distanceSquared(playerLocation) > maxDistanceSquared) {
-                continue;
-            }
-
-            ItemStack nearbyStack = itemEntity.getItemStack();
-            if (nearbyStack == null || nearbyStack.getType() == Material.AIR || nearbyStack.getAmount() <= 0) {
-                continue;
-            }
-
-            materialCounts.merge(nearbyStack.getType(), (long) nearbyStack.getAmount(), Long::sum);
-        }
+    private static boolean matchesStack(final ItemStack stack, final ItemStack template) {
+        return stack != null && !stack.isEmpty() && stack.isSimilar(template);
     }
 
     private void simulatePackedMaterialCounts(
-            final UUID playerId,
             final Map<Material, Long> materialCounts,
-            final ConfigurationSection packSection,
-            final CraftingRequirementState craftingState
+            final List<PackRule> rules,
+            final CraftingRequirementState craftingState,
+            final Predicate<Material> excluded
     ) {
         if (materialCounts.isEmpty()) {
             return;
         }
 
-        List<PackRule> rules = getSimulationPackRules(playerId, packSection, craftingState);
-        if (rules.isEmpty()) {
-            return;
+        List<PackRule> orderedRules = new ArrayList<>();
+        for (PackRule rule : rules) {
+            if (!excluded.test(rule.input())
+                    && isCraftingRequirementSatisfiedForRecipe(craftingState, rule.ratioIn())) {
+                orderedRules.add(rule);
+            }
         }
 
-        int maxPasses = Math.max(1, rules.size() * rules.size());
-        for (int pass = 0; pass < maxPasses; pass++) {
-            boolean changed = false;
-
-            for (PackRule rule : rules) {
-                long available = materialCounts.getOrDefault(rule.input(), 0L);
-                long crafts = available / rule.ratioIn();
-                if (crafts <= 0) {
-                    continue;
-                }
-
-                long consumed = crafts * rule.ratioIn();
-                long produced = crafts * rule.ratioOut();
-
-                long remainingInput = available - consumed;
-                if (remainingInput > 0) {
-                    materialCounts.put(rule.input(), remainingInput);
-                } else {
-                    materialCounts.remove(rule.input());
-                }
-
-                materialCounts.merge(rule.output(), produced, Long::sum);
-                changed = true;
-            }
-
-            if (!changed) {
-                return;
+        Map<Material, Integer> depths = new EnumMap<>(Material.class);
+        orderedRules.sort(Comparator.comparingInt(rule -> getPackDepth(rule.input(), rules, depths)));
+        for (PackRule rule : orderedRules) {
+            long available = materialCounts.getOrDefault(rule.input(), 0L);
+            long crafts = available / rule.ratioIn();
+            if (crafts > 0) {
+                materialCounts.put(rule.input(), available % rule.ratioIn());
+                materialCounts.merge(rule.output(), multiplyCount(crafts, rule.ratioOut()),
+                        (existing, produced) -> existing + Math.min(produced, Long.MAX_VALUE - existing));
             }
         }
     }
 
-    private List<PackRule> getSimulationPackRules(
-            final UUID playerId,
-            final ConfigurationSection packSection,
-            final CraftingRequirementState craftingState
-    ) {
-        List<PackRule> rules = new ArrayList<>();
-
-        for (String key : packSection.getKeys(false)) {
-            ConfigurationSection ruleSection = packSection.getConfigurationSection(key);
-            if (ruleSection == null) {
-                continue;
+    private int estimatePackedSlotCount(final Map<Material, Long> materialCounts, final int inventoryStackLimit) {
+        long slots = 0;
+        for (var entry : materialCounts.entrySet()) {
+            slots += slotsFor(entry.getValue(), Math.min(inventoryStackLimit, entry.getKey().getMaxStackSize()));
+            if (slots >= Integer.MAX_VALUE) {
+                return Integer.MAX_VALUE;
             }
-
-            Material input = Material.matchMaterial(key);
-            if (input == null
-                    || plugin.isPackInputDisabled(input)
-                    || plugin.isPackInputExcludedForRun(playerId, input)) {
-                continue;
-            }
-
-            String outputName = ruleSection.getString("output");
-            Material output = outputName == null ? null : Material.matchMaterial(outputName);
-            int ratioIn = ruleSection.getInt("ratio_in");
-            int ratioOut = ruleSection.getInt("ratio_out");
-
-            if (output == null || ratioIn <= 0 || ratioOut <= 0) {
-                continue;
-            }
-
-            if (!isCraftingRequirementSatisfiedForRecipe(craftingState, ratioIn)) {
-                continue;
-            }
-
-            rules.add(new PackRule(input, output, ratioIn, ratioOut));
         }
-
-        rules.sort(Comparator.comparingInt(rule -> getPackDepth(rule.input())));
-        return rules;
-    }
-
-    private long calculateTotalSlotsNeeded(final Map<Material, Long> materialCounts) {
-        long totalSlotsNeeded = 0;
-
-        for (Map.Entry<Material, Long> entry : materialCounts.entrySet()) {
-            Material material = entry.getKey();
-            long amount = entry.getValue();
-            if (material == null || amount <= 0) {
-                continue;
-            }
-
-            int maxStackSize = Math.max(1, material.getMaxStackSize());
-            totalSlotsNeeded += (amount + maxStackSize - 1L) / maxStackSize;
-        }
-
-        return totalSlotsNeeded;
+        return (int) slots;
     }
 
     private Set<Material> collectTrackableInputMaterials(
-            final UUID playerId,
-            final ConfigurationSection packSection
+            final List<PackRule> rules,
+            final Predicate<Material> excluded
     ) {
         Set<Material> trackableInputs = new HashSet<>();
-        for (String key : packSection.getKeys(false)) {
-            Material input = Material.matchMaterial(key);
-            if (input == null
-                    || plugin.isPackInputDisabled(input)
-                    || plugin.isPackInputExcludedForRun(playerId, input)) {
-                continue;
+        for (PackRule rule : rules) {
+            if (!excluded.test(rule.input())) {
+                trackableInputs.add(rule.input());
             }
-
-            trackableInputs.add(input);
         }
 
         return trackableInputs;
     }
 
-    private int countMaterial(final ItemStack[] contents, final Material material) {
-        int amount = 0;
-
+    private static long countMatchingItems(final ItemStack[] contents, final ItemStack template) {
+        long amount = 0;
         for (ItemStack stack : contents) {
-            if (stack == null || stack.getType() != material) {
-                continue;
+            if (matchesStack(stack, template)) {
+                amount += stack.getAmount();
             }
-
-            amount += stack.getAmount();
         }
-
         return amount;
     }
 
-    private ItemStack[] cloneContents(final ItemStack[] original) {
+    private static ItemStack[] cloneContents(final ItemStack[] original) {
         ItemStack[] copy = new ItemStack[original.length];
         for (int i = 0; i < original.length; i++) {
             copy[i] = original[i] == null ? null : original[i].clone();
@@ -2393,10 +2376,10 @@ public final class PackCommand implements Listener {
         return true;
     }
 
-    private boolean removeFromContents(final ItemStack[] contents, final Material material, int amount) {
+    private static void removeFromContents(final ItemStack[] contents, final ItemStack template, int amount) {
         for (int i = 0; i < contents.length && amount > 0; i++) {
             ItemStack stack = contents[i];
-            if (stack == null || stack.getType() != material) {
+            if (!matchesStack(stack, template)) {
                 continue;
             }
 
@@ -2409,49 +2392,35 @@ public final class PackCommand implements Listener {
                 amount = 0;
             }
         }
-
-        return amount == 0;
     }
 
-    private Map<Integer, ItemStack> addToContents(final ItemStack[] contents, final ItemStack toAdd) {
-        Map<Integer, ItemStack> leftovers = new HashMap<>();
+    private static int outputStackSpace(final ItemStack stack, final int maxStackSize) {
+        return Math.max(0, Math.min(maxStackSize, stack.getMaxStackSize()) - stack.getAmount());
+    }
 
-        int remaining = toAdd.getAmount();
-        Material material = toAdd.getType();
-        int maxStack = toAdd.getMaxStackSize();
-
+    private static void addToContents(
+            final ItemStack[] contents, final ItemStack template, int remaining, final int maxStackSize
+    ) {
         for (ItemStack stack : contents) {
-            if (remaining <= 0) {
+            if (remaining == 0) {
                 break;
             }
-            if (stack == null || stack.getType() != material) {
-                continue;
+            if (matchesStack(stack, template)) {
+                int moved = Math.min(outputStackSpace(stack, maxStackSize), remaining);
+                if (moved > 0) {
+                    stack.setAmount(stack.getAmount() + moved);
+                    remaining -= moved;
+                }
             }
-            if (stack.getAmount() >= maxStack) {
-                continue;
-            }
-
-            int space = maxStack - stack.getAmount();
-            int moved = Math.min(space, remaining);
-            stack.setAmount(stack.getAmount() + moved);
-            remaining -= moved;
         }
 
         for (int i = 0; i < contents.length && remaining > 0; i++) {
-            if (contents[i] != null) {
-                continue;
+            if (contents[i] == null || contents[i].isEmpty()) {
+                int moved = Math.min(maxStackSize, remaining);
+                contents[i] = ItemStack.of(template.getType(), moved);
+                remaining -= moved;
             }
-
-            int moved = Math.min(maxStack, remaining);
-            contents[i] = new ItemStack(material, moved);
-            remaining -= moved;
         }
-
-        if (remaining > 0) {
-            leftovers.put(0, new ItemStack(material, remaining));
-        }
-
-        return leftovers;
     }
 
     private void openExcludeMenu(final Player player, final int page) {
@@ -2461,33 +2430,34 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        int totalPages = getExcludeMenuPageCount(configuredInputs.size());
-        int safePage = Math.max(0, Math.min(page, totalPages - 1));
-        excludeMenuSessions.computeIfAbsent(
-                player.getUniqueId(),
-                ignored -> new ExcludeMenuSession(
-                        plugin.getPackInputExcludedPersistentSnapshot(player.getUniqueId()),
-                        plugin.getPackInputExcludedNextRunSnapshot(player.getUniqueId())
-                )
-        );
-
-        ExcludeMenuHolder holder = new ExcludeMenuHolder(
-                player.getUniqueId(), safePage, isBedrockPlayer.test(player.getUniqueId())
-        );
+        UUID playerId = player.getUniqueId();
+        ExcludeMenuHolder previous = excludeMenuSessions.get(playerId);
+        ExcludeMenuHolder holder = new ExcludeMenuHolder(playerId, isBedrockPlayer.test(playerId), configuredInputs);
         Inventory inventory = Bukkit.createInventory(
                 holder,
                 EXCLUDE_MENU_SIZE,
                 Component.text("SmartPack Exclusions", NamedTextColor.DARK_GREEN)
         );
-        holder.setInventory(inventory);
-        renderExcludeMenu(inventory, player, holder, configuredInputs, safePage, totalPages);
-        player.openInventory(inventory);
+        holder.inventory = inventory;
+        holder.session = new ExcludeMenuSession(plugin, playerId);
+        renderExcludeMenu(holder, page);
+        if (player.openInventory(inventory) == null) {
+            return;
+        }
+        if (previous != null) {
+            // Paper normally closes the previous view during openInventory.
+            finishExcludeMenu(player, previous, true);
+            holder.session = new ExcludeMenuSession(plugin, playerId);
+            renderExcludeMenu(holder, page);
+        }
+        excludeMenuSessions.put(playerId, holder);
     }
 
     private void handleExcludeMenuClick(final InventoryClickEvent event, final ExcludeMenuHolder holder) {
         event.setCancelled(true);
 
-        if (!(event.getWhoClicked() instanceof Player player)) {
+        if (!(event.getWhoClicked() instanceof Player player)
+                || excludeMenuSessions.get(player.getUniqueId()) != holder) {
             return;
         }
 
@@ -2499,87 +2469,70 @@ public final class PackCommand implements Listener {
             return;
         }
 
-        List<Material> configuredInputs = getConfiguredInputMaterials();
-        int totalPages = getExcludeMenuPageCount(configuredInputs.size());
+        int totalPages = getExcludeMenuPageCount(holder.inputs.size());
 
         if (rawSlot == EXCLUDE_MENU_MODE_SLOT) {
             if (holder.bedrock) {
                 holder.persistentEditMode = !holder.persistentEditMode;
-                renderCurrentExcludeMenu(event.getView().getTopInventory(), player, holder, holder.page(), totalPages);
+                renderExcludeMenu(holder, holder.page);
             }
             return;
         }
 
         if (rawSlot < EXCLUDE_MENU_CONTENT_SIZE) {
-            int materialIndex = (holder.page() * EXCLUDE_MENU_CONTENT_SIZE) + rawSlot;
-            if (materialIndex >= configuredInputs.size()) {
+            int materialIndex = holder.page * EXCLUDE_MENU_CONTENT_SIZE + rawSlot;
+            if (materialIndex >= holder.inputs.size()) {
                 return;
             }
 
-            Material material = configuredInputs.get(materialIndex);
+            Material material = holder.inputs.get(materialIndex);
+            ExcludeMenuSession session = holder.session;
             // Geyser cannot reliably distinguish left/right inventory clicks.
             // The mode button makes both actions available through ordinary clicks.
             if (holder.bedrock ? holder.persistentEditMode : event.getClick().isRightClick()) {
-                plugin.togglePackInputExcluded(player.getUniqueId(), material);
-                plugin.clearPackInputExcludedNextRun(player.getUniqueId(), material);
-
-                refreshExcludeMenuItem(event, rawSlot, player, material, holder, totalPages);
-
+                toggleDraftExclusion(session.persistent, material);
+                session.nextRun.remove(material);
+            } else if (!session.persistent.contains(material)) {
+                toggleDraftExclusion(session.nextRun, material);
+            } else {
                 return;
             }
 
-            if (plugin.isPackInputExcluded(player.getUniqueId(), material)) {
-                return;
-            }
-
-            plugin.togglePackInputExcludedNextRun(player.getUniqueId(), material);
-            refreshExcludeMenuItem(event, rawSlot, player, material, holder, totalPages);
+            holder.inventory.setItem(rawSlot, createExcludeMenuItem(material, holder));
             return;
         }
 
-        if (rawSlot == EXCLUDE_MENU_CANCEL_SLOT) {
-            ExcludeMenuSession session = excludeMenuSessions.get(player.getUniqueId());
-            if (session != null) {
-                boolean restored = plugin.replacePackInputExcludedPersistent(
-                        player.getUniqueId(),
-                        session.initialPersistentExclusions()
-                );
-                plugin.replacePackInputExcludedNextRun(
-                        player.getUniqueId(),
-                        session.initialNextRunExclusions()
-                );
-
-                if (restored) {
-                    player.sendMessage(Component.text("Exclusion changes canceled.", NamedTextColor.YELLOW));
-                } else {
-                    player.sendMessage(Component.text(
-                            "Could not fully restore exclusion changes. Check the server log.",
-                            NamedTextColor.RED
-                    ));
+        if (rawSlot == EXCLUDE_MENU_CANCEL_SLOT || rawSlot == EXCLUDE_MENU_APPLY_SLOT) {
+            finishExcludeMenu(player, holder, rawSlot == EXCLUDE_MENU_APPLY_SLOT);
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (player.getOpenInventory().getTopInventory().getHolder() == holder) {
+                    player.closeInventory();
                 }
-            }
-
-            excludeMenuSessions.remove(player.getUniqueId());
-            Bukkit.getScheduler().runTask(plugin, () -> player.closeInventory());
+            });
             return;
         }
 
-        if (rawSlot == EXCLUDE_MENU_APPLY_SLOT) {
-            ExcludeMenuSession session = excludeMenuSessions.remove(player.getUniqueId());
-            if (session != null) {
-                applyExcludeMenuChanges(player, session);
-            }
-            Bukkit.getScheduler().runTask(plugin, () -> player.closeInventory());
+        if (rawSlot == EXCLUDE_MENU_PREVIOUS_SLOT && holder.page > 0) {
+            renderExcludeMenu(holder, holder.page - 1);
+        } else if (rawSlot == EXCLUDE_MENU_NEXT_SLOT && holder.page + 1 < totalPages) {
+            renderExcludeMenu(holder, holder.page + 1);
+        }
+    }
+
+    private void finishExcludeMenu(final Player player, final ExcludeMenuHolder holder, final boolean apply) {
+        if (!holder.playerId.equals(player.getUniqueId()) || !excludeMenuSessions.remove(holder.playerId, holder)) {
             return;
         }
-
-        if (rawSlot == EXCLUDE_MENU_PREVIOUS_SLOT && holder.page() > 0) {
-            renderCurrentExcludeMenu(event.getView().getTopInventory(), player, holder, holder.page() - 1, totalPages);
-            return;
+        if (apply) {
+            applyExcludeMenuChanges(player, holder.session);
+        } else {
+            player.sendMessage(Component.text("Exclusion changes canceled.", NamedTextColor.YELLOW));
         }
+    }
 
-        if (rawSlot == EXCLUDE_MENU_NEXT_SLOT && holder.page() + 1 < totalPages) {
-            renderCurrentExcludeMenu(event.getView().getTopInventory(), player, holder, holder.page() + 1, totalPages);
+    private static void toggleDraftExclusion(final Set<Material> exclusions, final Material material) {
+        if (!exclusions.remove(material)) {
+            exclusions.add(material);
         }
     }
 
@@ -2656,15 +2609,14 @@ public final class PackCommand implements Listener {
     }
 
     private ItemStack createExcludeMenuItem(
-            final Player player,
             final Material material,
             final ExcludeMenuHolder holder
     ) {
         ItemStack item = new ItemStack(material);
         ItemMeta meta = item.getItemMeta();
 
-        boolean persistentExcluded = plugin.isPackInputExcluded(player.getUniqueId(), material);
-        boolean nextRunExcluded = plugin.isPackInputExcludedNextRun(player.getUniqueId(), material);
+        boolean persistentExcluded = holder.session.persistent.contains(material);
+        boolean nextRunExcluded = holder.session.nextRun.contains(material);
         Component statusPrefix = persistentExcluded
                 ? Component.text("X ", NamedTextColor.RED)
                 : nextRunExcluded
@@ -2752,7 +2704,7 @@ public final class PackCommand implements Listener {
                     .decoration(TextDecoration.ITALIC, false));
         }
         lore.addAll(List.of(
-                Component.text("Glowing slots have an active exclusion.", NamedTextColor.GRAY)
+                Component.text("Glowing slots show selected exclusions.", NamedTextColor.GRAY)
                         .decoration(TextDecoration.ITALIC, false),
                 Component.text("Red X = persistent, yellow ! = next run only.", NamedTextColor.GRAY)
                         .decoration(TextDecoration.ITALIC, false),
@@ -2804,18 +2756,12 @@ public final class PackCommand implements Listener {
     }
 
     private List<Material> getConfiguredInputMaterials() {
-        ConfigurationSection packSection = plugin.getPackRecipes();
+        List<PackRule> rules = plugin.getEffectivePackRules();
 
         List<Material> configuredInputs = new ArrayList<>();
-        for (String key : packSection.getKeys(false)) {
-            Material material = Material.matchMaterial(key);
-            if (material == null || !material.isItem()) {
-                continue;
-            }
-
-            configuredInputs.add(material);
+        for (PackRule rule : rules) {
+            configuredInputs.add(rule.input());
         }
-
         configuredInputs.sort(Comparator.comparing(this::getItemName));
         return configuredInputs;
     }
@@ -2824,62 +2770,25 @@ public final class PackCommand implements Listener {
         return Math.max(1, (int) Math.ceil((double) materialCount / EXCLUDE_MENU_CONTENT_SIZE));
     }
 
-    private void renderCurrentExcludeMenu(
-            final Inventory inventory,
-            final Player player,
-            final ExcludeMenuHolder holder,
-            final int page,
-            final int totalPages
-    ) {
-        List<Material> configuredInputs = getConfiguredInputMaterials();
-        int safePage = Math.max(0, Math.min(page, Math.max(0, totalPages - 1)));
-        excludeMenuSessions.computeIfAbsent(
-                player.getUniqueId(),
-                ignored -> new ExcludeMenuSession(
-                        plugin.getPackInputExcludedPersistentSnapshot(player.getUniqueId()),
-                        plugin.getPackInputExcludedNextRunSnapshot(player.getUniqueId())
-                )
-        );
-        renderExcludeMenu(inventory, player, holder, configuredInputs, safePage, getExcludeMenuPageCount(configuredInputs.size()));
-    }
-
-    private void renderExcludeMenu(
-            final Inventory inventory,
-            final Player player,
-            final ExcludeMenuHolder holder,
-            final List<Material> configuredInputs,
-            final int page,
-            final int totalPages
-    ) {
+    private void renderExcludeMenu(final ExcludeMenuHolder holder, final int requestedPage) {
+        List<Material> inputs = holder.inputs;
+        int totalPages = getExcludeMenuPageCount(inputs.size());
+        int page = Math.clamp(requestedPage, 0, totalPages - 1);
+        Inventory inventory = holder.inventory;
         inventory.clear();
-        holder.setPage(page);
+        holder.page = page;
 
         int startIndex = page * EXCLUDE_MENU_CONTENT_SIZE;
         for (int slot = 0; slot < EXCLUDE_MENU_CONTENT_SIZE; slot++) {
             int materialIndex = startIndex + slot;
-            if (materialIndex >= configuredInputs.size()) {
+            if (materialIndex >= inputs.size()) {
                 break;
             }
 
-            inventory.setItem(slot, createExcludeMenuItem(player, configuredInputs.get(materialIndex), holder));
+            inventory.setItem(slot, createExcludeMenuItem(inputs.get(materialIndex), holder));
         }
 
         fillExcludeMenuControls(inventory, page, totalPages, holder);
-    }
-
-    private void refreshExcludeMenuItem(
-            final InventoryClickEvent event,
-            final int rawSlot,
-            final Player player,
-            final Material material,
-            final ExcludeMenuHolder holder,
-            final int totalPages
-    ) {
-        event.getView().getTopInventory().setItem(rawSlot, createExcludeMenuItem(player, material, holder));
-        event.getView().getTopInventory().setItem(
-                EXCLUDE_MENU_INFO_SLOT,
-                createExcludeMenuInfoItem(holder.page(), totalPages, holder)
-        );
     }
 
     private String getMessage(final String path, final String fallback) {
@@ -2931,7 +2840,7 @@ public final class PackCommand implements Listener {
         return builder.toString();
     }
 
-    private String formatItemAmount(final int amount, final Material material) {
+    private String formatItemAmount(final long amount, final Material material) {
         return amount + " " + getItemName(material);
     }
 
@@ -2957,43 +2866,32 @@ public final class PackCommand implements Listener {
     }
 
     private int getPackDepth(final Material material) {
-        return getPackDepth(material, plugin.getPackRecipes(), new HashSet<>());
+        return getPackDepth(material, plugin.getEffectivePackRules(), new EnumMap<>(Material.class));
     }
 
     private int getPackDepth(
-            final Material material,
-            final ConfigurationSection packSection,
-            final Set<Material> visiting
+            final Material material, final List<PackRule> rules, final Map<Material, Integer> depths
     ) {
-        if (!visiting.add(material)) {
-            return 0;
+        Integer cached = depths.get(material);
+        if (cached != null) {
+            return cached;
         }
 
         int depth = 0;
-        for (String key : packSection.getKeys(false)) {
-            ConfigurationSection rule = packSection.getConfigurationSection(key);
-            if (rule == null) {
-                continue;
+        for (PackRule rule : rules) {
+            if (rule.output() == material) {
+                depth = Math.max(depth, getPackDepth(rule.input(), rules, depths) + 1);
             }
-
-            Material input = Material.matchMaterial(key);
-            String outputName = rule.getString("output");
-            Material output = outputName == null ? null : Material.matchMaterial(outputName);
-            if (input == null || output != material) {
-                continue;
-            }
-
-            depth = Math.max(depth, getPackDepth(input, packSection, visiting) + 1);
         }
 
-        visiting.remove(material);
+        depths.put(material, depth);
         return depth;
     }
 
     private String formatPackResult(
-            final int producedAmount,
+            final long producedAmount,
             final Material producedMaterial,
-            final int leftoverAmount,
+            final long leftoverAmount,
             final Material leftoverMaterial
     ) {
         String result = formatItemAmount(producedAmount, producedMaterial);
@@ -3007,43 +2905,56 @@ public final class PackCommand implements Listener {
 
     private record PackRequest(
             boolean automatic,
-            Inventory targetInventory,
-            boolean includeNearbyPickups,
-            boolean settleInventory,
+            InventoryView chestView,
+            Block chestBlock,
             boolean fromCommand
     ) {
 
-        private static PackRequest command(final Inventory inventory) {
-            return new PackRequest(false, inventory, inventory == null, true, true);
+        private static PackRequest command() {
+            return new PackRequest(false, null, null, true);
         }
 
         private static PackRequest manual() {
-            return new PackRequest(false, null, true, true, false);
+            return new PackRequest(false, null, null, false);
         }
 
         private static PackRequest auto() {
-            return new PackRequest(true, null, true, true, false);
+            return new PackRequest(true, null, null, false);
         }
 
-        private static PackRequest chest(final Inventory inventory) {
-            return new PackRequest(false, inventory, false, true, false);
-        }
-
-        private static PackRequest openedChest(final Inventory inventory) {
-            // Finish in the confirmed open view's tick instead of mutating an inventory after it closes.
-            return new PackRequest(false, inventory, false, false, false);
+        private static PackRequest openedChest(final InventoryView view, final Block block, final boolean fromCommand) {
+            return new PackRequest(false, view, block, fromCommand);
         }
 
         private boolean chestTarget() {
-            return targetInventory != null;
+            return chestView != null;
+        }
+
+        private boolean includeNearbyPickups() {
+            return !chestTarget();
+        }
+
+        private boolean settleInventory() {
+            return !chestTarget();
         }
 
         private Inventory targetInventory(final Player player) {
-            if (targetInventory == null) {
-                return player.getInventory();
-            }
+            return chestTarget() ? chestView.getTopInventory() : player.getInventory();
+        }
+    }
 
-            return targetInventory;
+    private record RunningPack(Player player, PackRequest request, PackExecution execution, PendingAutoPack auto) {}
+
+    private static final class PendingAutoPack {
+        private final Player player;
+        private final Set<AutoPackTrigger> triggers;
+        private boolean ready;
+        private boolean waitedForPack;
+        private boolean waitedForCooldown;
+
+        private PendingAutoPack(final Player player, final AutoPackTrigger trigger) {
+            this.player = player;
+            this.triggers = EnumSet.of(trigger);
         }
     }
 
@@ -3070,17 +2981,15 @@ public final class PackCommand implements Listener {
         }
     }
 
-    private record AttemptResult(
-            int produced,
-            int inputConsumed,
-            int leftoverInput,
-            int additionalSlotsNeeded,
-            boolean inventoryChanged
+    private record PackingPlan(
+            long availableInput, long inputConsumed, long outputProduced, int additionalSlotsNeeded, ItemStack[] packedContents
     ) {
     }
 
+    private record AttemptResult(int produced, int inputConsumed, boolean inventoryChanged) {
+    }
+
     private record PassResult(
-            int produced,
             boolean hadValidAttempt,
             boolean madeAnyChange,
             boolean blockedByCraftingRequirement,
@@ -3090,28 +2999,24 @@ public final class PackCommand implements Listener {
     }
 
     private record InventoryFailure(
-            int availableInput,
-            Material inputMaterial,
-            int producedAmount,
-            Material producedMaterial,
-            int leftoverInput,
-            int additionalSlotsNeeded
+            long availableInput, Material inputMaterial, long producedAmount, Material producedMaterial, long leftoverInput
     ) {
     }
 
     private record SkippedMaterial(int amount, Material material) {
     }
 
-    private record FailureSummary(int totalAdditionalSlotsNeeded, Map<Material, InventoryFailure> failures) {
+    private record FailureSummary(int slotsToUnblock, int nearbyPickupSlots, Map<Material, InventoryFailure> failures) {
     }
 
     private record PackResult(
-            int totalProduced,
+            boolean packedItems,
             boolean hadValidAttempt,
             boolean blockedByCraftingRequirement,
             boolean usedSmallRecipeBypass,
             boolean inventoryChangedDuringRun,
-            int totalAdditionalSlotsNeeded,
+            int slotsToUnblock,
+            int nearbyPickupSlots,
             Map<Material, InventoryFailure> inventoryFailures,
             List<SkippedMaterial> skippedMaterials
     ) {
@@ -3131,9 +3036,6 @@ public final class PackCommand implements Listener {
     }
 
     private record OutputAllocation(Material originMaterial, long remainder, int consumedInput) {
-    }
-
-    private record PackRule(Material input, Material output, int ratioIn, int ratioOut) {
     }
 
     private record CraftingTableContainers(boolean bundles, boolean shulkerBoxes) {
@@ -3160,14 +3062,23 @@ public final class PackCommand implements Listener {
         }
     }
 
-    private record ExcludeMenuSession(
-            Set<Material> initialPersistentExclusions,
-            Set<Material> initialNextRunExclusions
-    ) {
+    private static final class ExcludeMenuSession {
+        private final Set<Material> initialPersistent;
+        private final Set<Material> initialNextRun;
+        private final Set<Material> persistent;
+        private final Set<Material> nextRun;
+
+        private ExcludeMenuSession(final SmartPack plugin, final UUID playerId) {
+            initialPersistent = plugin.getPackInputExcludedPersistentSnapshot(playerId);
+            initialNextRun = plugin.getPackInputExcludedNextRunSnapshot(playerId);
+            persistent = new HashSet<>(initialPersistent);
+            nextRun = new HashSet<>(initialNextRun);
+        }
     }
 
     private static final class PackExecution {
 
+        private Set<Material> nextRunExclusions;
         private boolean hadValidAttempt;
         private boolean blockedByCraftingRequirement;
         private boolean usedSmallRecipeBypass;
@@ -3491,14 +3402,16 @@ public final class PackCommand implements Listener {
 
         private final UUID playerId;
         private final boolean bedrock;
+        private final List<Material> inputs;
+        private ExcludeMenuSession session;
         private int page;
         private boolean persistentEditMode;
         private Inventory inventory;
 
-        private ExcludeMenuHolder(final UUID playerId, final int page, final boolean bedrock) {
+        private ExcludeMenuHolder(final UUID playerId, final boolean bedrock, final List<Material> inputs) {
             this.playerId = playerId;
-            this.page = page;
             this.bedrock = bedrock;
+            this.inputs = List.copyOf(inputs);
         }
 
         @Override
@@ -3506,20 +3419,5 @@ public final class PackCommand implements Listener {
             return inventory;
         }
 
-        private int page() {
-            return page;
-        }
-
-        private UUID playerId() {
-            return playerId;
-        }
-
-        private void setPage(final int page) {
-            this.page = page;
-        }
-
-        private void setInventory(final Inventory inventory) {
-            this.inventory = inventory;
-        }
     }
 }

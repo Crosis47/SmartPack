@@ -14,18 +14,23 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Build and publish release
+  resolve:
+    name: Resolve release candidate
     runs-on: ubuntu-latest
-
+    outputs:
+      should_release: ${{ steps.release.outputs.should_release }}
+      candidate_sha: ${{ steps.release.outputs.candidate_sha }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      create_tag: ${{ steps.release.outputs.create_tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve release target
         id: release
@@ -36,59 +41,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            requested="${REQUESTED_TAG#refs/tags/}"
-            version="${requested#v}"
-            tag="v$version"
-            source="manual"
-          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-            version="${tag#v}"
-            source="tag"
-          else
-            version="$(
-              python3 - <<'PY'
+          pom_version() {
+            git show "$1:pom.xml" | python3 -c '
+          import sys
           import xml.etree.ElementTree as ET
 
-          namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
-          project = ET.parse("pom.xml").getroot()
-          version = project.findtext("m:version", namespaces=namespace)
+          version = ET.parse(sys.stdin).getroot().findtext("{http://maven.apache.org/POM/4.0.0}version")
           if not version:
               raise SystemExit("pom.xml does not define project.version")
           print(version)
-          PY
-            )"
-            tag="v$version"
-            source="pom"
+          '
+          }
 
+          candidate=$(git rev-parse "$GITHUB_SHA^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            requested="${REQUESTED_TAG#refs/tags/}"
+            version="${requested#v}"
+            source=manual
+          elif [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            source=tag
+          else
+            version=$(pom_version "$candidate")
+            source=pom
             previous_version=""
             if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] \
               && git cat-file -e "$BEFORE_SHA:pom.xml" 2>/dev/null; then
-              previous_pom="$(mktemp)"
-              git show "$BEFORE_SHA:pom.xml" > "$previous_pom"
-              previous_version="$(
-                POM_FILE="$previous_pom" python3 - <<'PY'
-          import os
-          import xml.etree.ElementTree as ET
-
-          namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
-          project = ET.parse(os.environ["POM_FILE"]).getroot()
-          version = project.findtext("m:version", namespaces=namespace)
-          print(version or "")
-          PY
-              )"
-              rm -f "$previous_pom"
+              previous_version=$(pom_version "$BEFORE_SHA")
             fi
 
             if [[ "$previous_version" == "$version" ]]; then
               echo "::notice::No Maven project version bump detected. project.version is still $version. Skipping release."
-              {
-                echo "should_release=false"
-                echo "source=$source"
-              } >> "$GITHUB_OUTPUT"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-
             echo "::notice::Detected pom.xml version bump from ${previous_version:-unknown} to $version."
           fi
 
@@ -96,89 +82,96 @@ jobs:
             echo "::error::Release versions must look like 1.2.3 or 1.2.3-rc.1."
             exit 1
           fi
+          tag="v$version"
+          tag_ref="refs/tags/$tag"
+          create_tag=false
 
-          {
-            echo "should_release=true"
-            echo "source=$source"
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "artifact=target/smartpack-$version.jar"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Prepare release ref
-        id: release_ref
-        if: steps.release.outputs.should_release == 'true'
-        shell: bash
-        env:
-          TAG: ${{ steps.release.outputs.tag }}
-          SOURCE: ${{ steps.release.outputs.source }}
-        run: |
-          set -euo pipefail
-          git fetch --tags --force
-
-          if [[ "$SOURCE" == "manual" ]] && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Using existing release tag $TAG."
-            git checkout --detach "refs/tags/$TAG"
-            echo "create_tag=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$SOURCE" == "manual" || "$SOURCE" == "pom" ]]; then
-            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-              echo "::error::Tag $TAG already exists. Bump pom.xml to a new version or manually release that tag."
+          if git show-ref --verify --quiet "$tag_ref"; then
+            tagged_sha=$(git rev-parse "$tag_ref^{commit}")
+            if [[ "$source" == manual ]]; then
+              candidate="$tagged_sha"
+            elif [[ "$tagged_sha" != "$candidate" ]]; then
+              echo "::error::Tag $tag points to a different commit. Bump pom.xml or manually release that tag."
               exit 1
             fi
-
-            echo "::notice::Tag $TAG does not exist yet. It will be created from $GITHUB_SHA after the build passes."
-            echo "create_tag=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$source" == tag ]]; then
+            echo "::error::Pushed tag $tag no longer exists."
+            exit 1
           else
-            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            create_tag=true
           fi
 
-      - name: Set up Java
-        if: steps.release.outputs.should_release == 'true'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "25"
-          cache: maven
+          echo "::notice::Resolved $tag to $candidate ($source)."
+          {
+            echo "should_release=true"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "candidate_sha=$candidate"
+            echo "create_tag=$create_tag"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Validate Maven version
-        if: steps.release.outputs.should_release == 'true'
+  compatibility:
+    name: Verify release candidate
+    needs: resolve
+    if: needs.resolve.outputs.should_release == 'true'
+    uses: ./.github/workflows/compatibility.yml
+    with:
+      candidate_sha: ${{ needs.resolve.outputs.candidate_sha }}
+      release_version: ${{ needs.resolve.outputs.version }}
+
+  publish:
+    name: Publish the verified release
+    needs: [resolve, compatibility]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: stable-release-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.candidate_sha }}
+
+      - name: Download verified production JAR
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.compatibility.outputs.artifact_id }}
+          path: candidate
+
+      - name: Verify release artifact and evidence
         shell: bash
         env:
-          VERSION: ${{ steps.release.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.resolve.outputs.candidate_sha }}
+          VERIFIED_SHA: ${{ needs.compatibility.outputs.candidate_sha }}
+          VERIFIED_ATTEMPT: ${{ needs.compatibility.outputs.verified_attempt }}
+          JAR_SHA256: ${{ needs.compatibility.outputs.jar_sha256 }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          pom_version="$(mvn -B -q help:evaluate -Dexpression=project.version -DforceStdout)"
-
-          if [[ "$pom_version" != "$VERSION" ]]; then
-            echo "::error::Tag version $VERSION does not match pom.xml version $pom_version."
+          if [[ "$VERIFIED_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$VERIFIED_SHA" != "$CANDIDATE_SHA" \
+            || "$(git rev-parse HEAD)" != "$CANDIDATE_SHA" ]]; then
+            echo "::error::Compatibility evidence does not match this attempt and candidate. Re-run all jobs."
             exit 1
           fi
-
-      - name: Build plugin
-        if: steps.release.outputs.should_release == 'true'
-        run: mvn -B -ntp clean package
+          printf '%s  candidate/smartpack-%s.jar\n' "$JAR_SHA256" "$VERSION" | sha256sum --check --strict
 
       - name: Prepare release notes
-        if: steps.release.outputs.should_release == 'true'
         shell: bash
         env:
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
 
-          set +e
-          awk -v version="$VERSION" '
-            $0 ~ "^## \\[" version "\\]" { capture = 1; found = 1; next }
+          if ! awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { capture = 1; found = 1; next }
             capture && /^---$/ { exit }
             capture && /^## \[/ { exit }
             capture { print }
             END { if (!found) exit 1 }
-          ' CHANGELOG.md > release-notes.md
-          status=$?
-          set -e
-
-          if [[ $status -ne 0 || ! -s release-notes.md ]]; then
+          ' CHANGELOG.md > release-notes.md || [[ ! -s release-notes.md ]]; then
             {
               echo "SmartPack $VERSION"
               echo
@@ -186,45 +179,47 @@ jobs:
             } > release-notes.md
           fi
 
-      - name: Create release tag
-        if: steps.release.outputs.should_release == 'true' && steps.release_ref.outputs.create_tag == 'true'
+      - name: Create tag if needed and publish GitHub release
         shell: bash
         env:
-          TAG: ${{ steps.release.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.resolve.outputs.candidate_sha }}
+          CREATE_TAG: ${{ needs.resolve.outputs.create_tag }}
         run: |
           set -euo pipefail
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag_ref="refs/tags/$TAG"
+          status=0
+          remote_refs=$(git ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}") || status=$?
+          case "$status" in
+            0)
+              # An annotated tag has both a tag object and a peeled commit.
+              tagged_sha=$(awk -v ref="$tag_ref" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 } END { print (peeled ? peeled : tag) }' <<< "$remote_refs")
+              if [[ "$tagged_sha" != "$CANDIDATE_SHA" ]]; then
+                echo "::error::Tag $TAG now points to a different commit."
+                exit 1
+              fi
+              ;;
+            2)
+              if [[ "$CREATE_TAG" != true ]]; then
+                echo "::error::Tag $TAG disappeared after candidate resolution."
+                exit 1
+              fi
+              git push origin "$CANDIDATE_SHA:$tag_ref"
+              ;;
+            *) exit "$status" ;;
+          esac
 
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-            echo "::error::Tag $TAG was created while this workflow was running. Re-run the workflow to use that tag."
-            exit 1
-          fi
-
-          git tag "$TAG"
-          git push origin "refs/tags/$TAG"
-
-      - name: Publish GitHub release
-        if: steps.release.outputs.should_release == 'true'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
-          ARTIFACT: ${{ steps.release.outputs.artifact }}
-        run: |
-          set -euo pipefail
-
-          test -f "$ARTIFACT"
-
+          artifact="candidate/smartpack-$VERSION.jar#SmartPack $VERSION.jar"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --title "SmartPack $VERSION" \
               --notes-file release-notes.md
-            gh release upload "$TAG" "$ARTIFACT#SmartPack $VERSION.jar" --clobber
+            gh release upload "$TAG" "$artifact" --clobber
           else
-            gh release create "$TAG" "$ARTIFACT#SmartPack $VERSION.jar" \
+            gh release create "$TAG" "$artifact" \
               --verify-tag \
               --title "SmartPack $VERSION" \
               --notes-file release-notes.md

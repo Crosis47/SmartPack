@@ -47,6 +47,34 @@ Versions below 1.21.11 are not supported.
 3. Run `/pack` to pack inventory materials, or `/pack exclude` to choose materials to skip. If `/pack` asks for a crafting table, stand near one and try again.
 4. After changing the config, run `/pack reload` with `smartpack.reload` permission.
 
+SmartPack keeps the previous settings and recipes if `/pack reload` fails.
+Check the server log for the file path and the cause. If the file cannot be
+loaded at startup, SmartPack disables itself until you fix or restore it and
+restart the server. A config from a newer SmartPack release is left untouched
+and requires a compatible SmartPack release or a config backup from this version.
+Set `activation.mode` to `COMMAND` or `SMART_PACKER_ITEM` and set
+`requirements.crafting_table_mode` to `DISABLED`, `INVENTORY_ONLY`, `NEARBY_ONLY`,
+or `INVENTORY_OR_NEARBY`. Leaving either key out uses the bundled default. An
+invalid mode prevents SmartPack from applying the edited file.
+When `SMART_PACKER_ITEM` mode is enabled, its crafting recipe must be valid for
+the configuration to load.
+
+### Upgrading a linked config file
+
+SmartPack can load a current, complete `config.yml` through a symbolic link to a
+regular file. If it needs to upgrade the file or save missing defaults, it
+refuses to replace the symbolic link. It also refuses to replace a hard-linked
+file when Java's filesystem provider exposes its link count.
+
+The default Java filesystem provider on Windows does not expose NTFS hard-link
+counts. The same limitation applies to other providers without `unix:nlink`.
+On those providers, upgrading a hard-linked `config.yml` can leave its other
+names pointing to the old contents. Before upgrading a linked config, stop
+Paper, copy the contents to a separate backup, remove only the SmartPack
+`config.yml` link, and copy the backup to `plugins/SmartPack/config.yml` as a
+regular file. Start Paper with the upgraded JAR and use that standalone file
+for future edits. Keep the backup until you have checked the settings.
+
 ### Bedrock setup
 
 SmartPack detects Bedrock sessions through Geyser-Spigot or Floodgate on the
@@ -76,11 +104,18 @@ A table inside a bundle inside a shulker box requires both settings. An enabled
 legacy `requirements.crafting_table_check_containers` setting carries over to
 bundles. Run `/pack reload` to apply config changes.
 
+`/pack chest` opens the single or double chest you are looking at within reach and
+packs it while the chest is open. The server must allow you to open the chest.
+
 To make remote packing audible, set `activation.noise_without_crafting_table`
 to `true` in `config.yml` and run `/pack reload`. A successful `/pack` or
 `/pack chest` plays a smithing table sound at the player and emits a vibration that
 nearby sculk sensors can detect. A placed crafting table within
-`requirements.crafting_table_range` (5 blocks by default) keeps the command quiet.
+`requirements.crafting_table_range` keeps the command quiet. The same range
+applies to nearby requirements and nearby auto-pack. It defaults to 5 blocks and
+is clamped to 0–8. The search uses an inclusive sphere around the player's block
+position and checks only loaded chunks in the player's world. At 0, only that
+block position is checked.
 Recipes that qualify for `requirements.bypass_crafting_table_for_small_recipes`
 are also quiet. A run that also packs a recipe above the bypass limit can still
 make noise.
@@ -93,8 +128,37 @@ with the exact reverse quantities. This includes eligible datapack recipes.
 The packing command runs the compression direction. Unpacking uses the
 server's crafting recipe.
 
+SmartPack packs plain items and keeps named, customized, and plugin-marked
+stacks intact. It packs all complete batches for an input together when their
+output fits. If several conversions are blocked, the slot message reports
+how much space will unblock at least one of them. Manual inventory packing can show a separate
+estimate for nearby drops using `inventory_full.include_nearby_pickups`.
+
 Use `pack:` in `config.yml` to add custom conversions or select a conversion
-for an input with multiple matches. Entries there take precedence over discovery.
+for an input with multiple matches. Each item type can have one entry. For
+example, `IRON_INGOT` and `minecraft:iron_ingot` identify the same input, so
+configuring both rejects both entries. Any configured input reserves that
+item type, even if its rule is invalid or disabled. Remove the entry to
+restore automatic discovery for that input.
+
+Custom rules may increase item count if their output fits in the inventory.
+Both quantities must be positive whole numbers and the input and output must
+be different items. SmartPack rejects every custom rule in a custom cycle.
+When a discovered rule would close a cycle with custom rules, the valid custom
+rules take precedence.
+
+Discovery requires material choices that all accept the same plain item and
+an exact plain-item round trip. Custom validation also accepts exact ingredient
+choices that match a plain stack. A recipe that needs or produces customized
+items or leaves crafting remainders cannot establish a round trip. Custom rules
+without a round trip can be warned about and disabled using the `validation:`
+settings. A custom rule with a matching plain forward recipe may still run
+under the disable option for these output families: wool, carpet, beds, banners,
+concrete and concrete powder, stained glass and panes, colored terracotta,
+colored shulker boxes, colored candles, and dyes. This exception applies only
+to explicit custom rules and can still trigger a warning about the missing
+round trip.
+
 On upgrade, SmartPack removes old bundled entries with their original values and
 keeps customized entries. Run `/pack reload` after changing loaded recipes or
 editing `pack:`.
@@ -164,29 +228,35 @@ copy afterward. Outside a proxy environment it runs Maven normally. It does not
 change global Codex settings or the repository-local dependency cache.
 
 Maven uses the repository-local cache in `.mvn/repository`, configured by
-`.mvn/maven.config`. Compatibility CI also compiles against Paper 1.21.11 and
-26.1.2 to catch accidental use of newer APIs:
+`.mvn/maven.config`. GitHub Actions uses the same repository path. Compatibility
+CI also compiles against Paper 1.21.11 and 26.1.2 to catch accidental use of
+newer APIs:
 
 ```bash
 mvn clean verify -Dpaper.api.version=1.21.11-R0.1-SNAPSHOT
 mvn clean verify -Dpaper.api.version=26.1.2.build.53-stable
 ```
 
-The Paper Compatibility workflow also runs the same 26.3-built JAR on Paper
-1.21.11 with Java 21, and Paper 26.1.2 and 26.3 with Java 25. Each disposable
+The Paper Compatibility workflow runs the same production JAR on Paper 1.21.11
+with Java 21, and Paper 26.1.2 and 26.3 with Java 25. Each disposable
 server checks plugin startup, command registration/reload, SQLite exclusions and
 auto-pack preferences, tiered chest inventory packing, full-inventory safety,
 Smart Packer item metadata, recipe registration, and cooldown tooltip updates.
 The probe also checks command visibility, exclusion editing, pagination, Apply
-and Cancel, and the SmartPacker's auto-mode controls. Test actual Bedrock menus
-and autocomplete in a Bedrock client connected through Geyser.
-The server probe lives under `src/test/` and is packaged separately for CI; it
-is never included in the production JAR. Console logs are retained as artifacts.
+and Cancel, the SmartPacker's auto-mode controls, chest open vetoes, and changed
+chest views. Plain Paper jobs report Bedrock provider coverage as skipped. A
+separate loopback-only Paper 26.3 run requires the pinned Geyser-Spigot and
+Floodgate fixtures and verifies that both encode the SmartPacker form and handle
+button selections and dismissal. The server probe in `src/test/` is packaged
+separately from the production JAR. Console logs and results are retained as
+workflow artifacts.
 
 Before releasing, also check player-driven `/pack`, `/pack chest`, the exclusion
 menu, auto-pack triggers, Smart Packer crafting, and cooldown interactions in
-game. Use separate test worlds for each version. Passing compilation alone does
-not establish runtime compatibility; the server matrix must pass as well.
+game. Use the server's protection plugins to verify that allowed chests open and
+pack, and that denied chests stay unchanged. Use separate test worlds for each
+version. Use a real Bedrock client connected through Geyser to check menu
+rendering, autocomplete and chest access.
 
 ## Release
 
@@ -194,9 +264,12 @@ GitHub Actions publishes a release when a version bump in `pom.xml` reaches
 `master`. Include the `pom.xml` change and matching `CHANGELOG.md` entry in the
 release PR.
 
-The workflow builds with Java 25, verifies that the tag matches the Maven
-version, creates `v<version>` after the build passes, and uploads
-`target/smartpack-<version>.jar` to the GitHub release.
+The workflow resolves the release commit first and verifies that the tag
+matches that commit's Maven version. It builds the production JAR once with
+Java 25 and requires every compatibility job to pass with that commit and the
+same JAR checksum. Only then can it create `v<version>` or publish or replace
+the GitHub release asset. Release notes come from the matching `CHANGELOG.md`
+entry at the release commit.
 
 Releases can still be created by pushing a version tag directly:
 
@@ -206,9 +279,14 @@ git push origin v2.2.0
 ```
 
 The workflow can also be run manually from the Actions tab with either `X.Y.Z`
-or `vX.Y.Z`. Manual runs use an existing matching tag when one is present; when
-the tag does not exist yet, the workflow creates it from the selected branch
-after the build passes.
+or `vX.Y.Z`. Manual runs verify the commit at an existing matching tag. For a
+new tag they verify the selected ref's commit and create the tag after checks
+pass. To retry a failed release, choose **Re-run all jobs** so the build and
+compatibility results come from the same attempt. To recover publication for an
+existing tag, manually run **Release** with that tag. The tagged commit must
+contain the compatibility probe and pass the current checks before assets can
+be replaced. To test a commit without publishing, dispatch **Paper
+Compatibility** on its branch or tag.
 
 ### Development Releases
 

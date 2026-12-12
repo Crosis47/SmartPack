@@ -85,7 +85,9 @@ requirements:
   # To count a table in a bundle inside a shulker box, enable both settings.
   crafting_table_check_shulker_boxes: false
 
-  # Search radius for nearby crafting tables, also used by command noise.
+  # Search radius for nearby crafting tables, command noise and nearby auto-pack.
+  # Values are clamped to 0–8 (default 5). Only loaded chunks in the player's
+  # world are checked. A radius of 0 checks only the player's block position.
   crafting_table_range: 5
 
   # If true, small recipes bypass the crafting-table requirement and command noise.
@@ -104,8 +106,8 @@ chest_pack:
   # Master switch for packing placed chest inventories.
   enabled: true
 
-  # Allow /pack chest in COMMAND mode while the player is looking at a chest
-  # within their block interaction range.
+  # In COMMAND mode, /pack chest opens and packs the single or double chest the
+  # player is looking at within reach, provided the server allows it to open.
   command: true
 
   # In SMART_PACKER_ITEM mode, right-clicking the Smart Packer while a chest is
@@ -214,6 +216,7 @@ message:
     # Placeholder:
     #   [slots] = number of additional inventory slots needed
     inventory_full_actionbar: "§6Pack blocked: need [slots] more slot(s)."
+    inventory_full_next_actionbar: "§6Free [slots] slot(s) to pack at least one remaining material."
 
   info:
     more_available_at_crafting_table: "§7More materials can be packed at a crafting table."
@@ -250,6 +253,7 @@ message:
     smart_packer_item_required: "§cYou must have a Smart Packer in your inventory to use this command."
     chest_pack_disabled: "§cChest packing is disabled on this server."
     no_chest_target: "§eLook at a chest within interaction range to pack it."
+    chest_open_failed: "§cYou must be able to open the chest to pack it."
     bedrock_chest_open_failed: "§eYou must be able to open the chest to pack it."
     nothing_to_pack: "§eYou do not have any valid materials to pack."
     chest_nothing_to_pack: "§eChest does not have any valid materials to pack."
@@ -266,6 +270,10 @@ message:
     # Placeholder:
     #   [slots] = number of additional inventory slots needed
     inventory_full_summary: "§6Inventory full summary: [slots] additional slot(s) needed."
+    # For several blocked conversions, [slots] is enough to unblock at least one.
+    inventory_full_next: "§6Free [slots] slot(s) to pack at least one remaining material."
+    # Optional estimate of extra slots for nearby drops after packing.
+    inventory_full_pickup_estimate: "§7Nearby drops may take about [slots] extra slot(s) after packing."
 
     # Crafting table requirement messages.
     crafting_table_required_inventory: "§4You must have a crafting table in your inventory to use this command."
@@ -282,10 +290,12 @@ message:
 # ============================================================================
 validation:
   # Log a startup/reload warning when a custom recipe does not appear
-  # reversible using the server's currently loaded crafting recipes.
+  # to have an exact plain-item round trip in the loaded crafting recipes.
   warn_if_not_reversible: true
 
-  # If true, non-reversible custom recipes are ignored at runtime.
+  # If true, custom recipes without that round trip are disabled. Explicit
+  # custom recipe output variants listed in the README can still run if
+  # they have a matching plain forward recipe.
   disable_non_reversible_recipes: false
 
 
@@ -293,11 +303,12 @@ validation:
 #  SECTION 08: INVENTORY-FULL ESTIMATES
 # ============================================================================
 inventory_full:
-  # If true, inventory-full slot estimates include nearby item entities that
-  # are already close enough to be picked up.
+  # Show a separate nearby-drop estimate in manual inventory packing feedback.
+  # The estimate never changes the reported space needed for items already held.
   include_nearby_pickups: true
 
-  # Radius used for nearby pickup scanning. Set to 0 to disable the scan.
+  # Radius used for nearby pickup estimates, up to 16 blocks and 256 examined entities.
+  # Set to 0 to disable the scan.
   pickup_radius: 2.0
 
 
@@ -308,6 +319,10 @@ inventory_full:
 # SmartPack discovers single-material compression recipes with a matching
 # unpacking recipe at startup and on /pack reload.
 # Add entries below to extend the list or override a discovered input.
+# Use one key per input item, even when using material aliases.
+# Invalid or disabled overrides also suppress discovery for their input.
+# Both quantities must be positive integers. Self-conversions and cycles
+# are rejected. Expanding custom conversions still need enough space.
 #
 # Example:
 # pack:

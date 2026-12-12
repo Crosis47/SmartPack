@@ -4,6 +4,23 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+      release_version:
+        required: true
+        type: string
+    outputs:
+      candidate_sha:
+        value: ${{ jobs.build.outputs.candidate_sha }}
+      jar_sha256:
+        value: ${{ jobs.build.outputs.jar_sha256 }}
+      artifact_id:
+        value: ${{ jobs.build.outputs.artifact_id }}
+      verified_attempt:
+        value: ${{ jobs.verify.outputs.attempt }}
 
 permissions:
   contents: read
@@ -18,28 +35,88 @@ jobs:
         paper:
           - 1.21.11-R0.1-SNAPSHOT
           - 26.1.2.build.53-stable
-          - 26.3.build.222-stable
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
-      - name: Compile and package with Java 21 bytecode
-        run: mvn -B -ntp clean verify -Dpaper.api.version=${{ matrix.paper }}
-      - name: Package server compatibility probe
-        if: matrix.paper == '26.3.build.222-stable'
-        run: jar --create --file target/compatibility-probe.jar -C target/test-classes .
-      - uses: actions/upload-artifact@v4
-        if: matrix.paper == '26.3.build.222-stable'
+      - name: Compile with Java 21 bytecode
+        env:
+          PAPER_API_VERSION: ${{ matrix.paper }}
+        run: mvn -B -ntp -Dmaven.repo.local=.mvn/repository clean test -Dpaper.api.version="$PAPER_API_VERSION"
+
+  build:
+    name: Build the compatibility candidate
+    runs-on: ubuntu-latest
+    outputs:
+      candidate_sha: ${{ steps.build.outputs.candidate_sha }}
+      jar_sha256: ${{ steps.build.outputs.jar_sha256 }}
+      probe_sha256: ${{ steps.build.outputs.probe_sha256 }}
+      artifact_id: ${{ steps.jar.outputs.artifact-id }}
+      probe_id: ${{ steps.probe.outputs.artifact-id }}
+      attempt: ${{ steps.build.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v6
         with:
-          name: compatibility-plugins
-          path: target/*.jar
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Validate version and package the JAR and probe
+        id: build
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ inputs.candidate_sha || github.sha }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          candidate=$(git rev-parse HEAD)
+          test "$candidate" = "$(git rev-parse "$REQUESTED_SHA^{commit}")"
+
+          version=$(mvn -B -q -Dmaven.repo.local=.mvn/repository help:evaluate -Dexpression=project.version -DforceStdout -Dstyle.color=never)
+          # Some Maven/Jansi versions still emit ANSI reset codes with color disabled.
+          version=$(sed $'s/\033\\[[0-9;]*m//g' <<< "$version")
+          if [[ -n "$RELEASE_VERSION" && "$version" != "$RELEASE_VERSION" ]]; then
+            echo "::error::Tag version $RELEASE_VERSION does not match pom.xml version $version."
+            exit 1
+          fi
+
+          mvn -B -ntp -Dmaven.repo.local=.mvn/repository clean verify
+          mkdir -p candidate probe
+          cp "target/smartpack-$version.jar" "candidate/smartpack-$version.jar"
+          jar --create --file probe/compatibility-probe.jar -C target/test-classes .
+
+          read -r jar_sha256 _ < <(sha256sum "candidate/smartpack-$version.jar")
+          read -r probe_sha256 _ < <(sha256sum probe/compatibility-probe.jar)
+          printf 'candidate_sha=%s\njar_sha256=%s\nprobe_sha256=%s\nattempt=%s\njar_path=%s\n' \
+            "$candidate" "$jar_sha256" "$probe_sha256" "$GITHUB_RUN_ATTEMPT" \
+            "candidate/smartpack-$version.jar" >> "$GITHUB_OUTPUT"
+          printf 'Candidate commit %s, JAR SHA-256 %s\n' "$candidate" "$jar_sha256"
+
+      - name: Upload production JAR
+        id: jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartpack-candidate-${{ github.run_attempt }}
+          path: ${{ steps.build.outputs.jar_path }}
+          if-no-files-found: error
+      - name: Upload compatibility probe
+        id: probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartpack-compatibility-probe-${{ github.run_attempt }}
+          path: probe/compatibility-probe.jar
           if-no-files-found: error
 
   runtime:
-    name: Run same JAR on Paper ${{ matrix.paper }} / Java ${{ matrix.java }}
-    needs: compile
+    name: Paper ${{ matrix.paper }} / Java ${{ matrix.java }} (${{ matrix.providers }})
+    needs: [compile, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -48,10 +125,16 @@ jobs:
         include:
           - paper: '1.21.11'
             java: '21'
+            providers: plain
           - paper: '26.1.2'
             java: '25'
+            providers: plain
           - paper: '26.3'
             java: '25'
+            providers: plain
+          - paper: '26.3'
+            java: '25'
+            providers: bedrock
     steps:
       - uses: actions/setup-java@v5
         with:
@@ -59,25 +142,90 @@ jobs:
           java-version: ${{ matrix.java }}
       - uses: actions/download-artifact@v4
         with:
-          name: compatibility-plugins
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
           path: run/plugins
-      - name: Download stable Paper server
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.probe_id }}
+          path: run/plugins
+
+      - name: Download Paper server
         working-directory: run
+        shell: bash
         env:
           PAPER_VERSION: ${{ matrix.paper }}
+          PROVIDERS: ${{ matrix.providers }}
         run: |
           set -euo pipefail
           agent='SmartPack-Compatibility/1.0 (https://github.com/Crosis47/SmartPack)'
-          curl -fsSL --retry 3 -A "$agent" \
-            "https://fill.papermc.io/v3/projects/paper/versions/$PAPER_VERSION/builds" > builds.json
-          url=$(jq -er 'first(.[] | select(.channel == "STABLE") | .downloads."server:default".url)' builds.json)
+          api="https://fill.papermc.io/v3/projects/paper/versions/$PAPER_VERSION/builds"
+          if [[ "$PROVIDERS" == bedrock ]]; then
+            # Keep the server build fixed for the pinned Bedrock fixtures.
+            curl -fsSL --retry 3 -A "$agent" "$api/227" > build.json
+          else
+            curl -fsSL --retry 3 -A "$agent" "$api" | jq -e 'first(.[] | select(.channel == "STABLE"))' > build.json
+          fi
+          url=$(jq -er '.downloads."server:default".url' build.json)
+          checksum=$(jq -er '.downloads."server:default".checksums.sha256' build.json)
           curl -fsSL --retry 3 -A "$agent" "$url" -o server.jar
-      - name: Run compatibility checks in disposable world
+          printf '%s  server.jar\n' "$checksum" | sha256sum --check --strict
+
+      - name: Install pinned Bedrock providers on loopback
+        if: matrix.providers == 'bedrock'
         working-directory: run
-        env:
-          PAPER_VERSION: ${{ matrix.paper }}
+        shell: bash
         run: |
           set -euo pipefail
+          api=https://download.geysermc.org/v2/projects
+          curl -fsSL --retry 3 "$api/geyser/versions/2.12.1/builds/1305/downloads/spigot" -o plugins/Geyser-Spigot.jar
+          curl -fsSL --retry 3 "$api/floodgate/versions/2.2.5/builds/141/downloads/spigot" -o plugins/floodgate-spigot.jar
+          sha256sum --check --strict <<'CHECKSUMS'
+          590802b7811176b1ccb23d65ae09f4848f32e4262fb76f18869c1698a46b3057  plugins/Geyser-Spigot.jar
+          21570aff9ce17d6983928e8552777760e1ede5050026b04c686b0ae112e6fd7e  plugins/floodgate-spigot.jar
+          CHECKSUMS
+          mkdir -p plugins/Geyser-Spigot
+          cat > plugins/Geyser-Spigot/config.yml <<'GEYSER'
+          bedrock:
+            address: 127.0.0.1
+            port: 19132
+            clone-remote-port: false
+            transport: nethernet
+            signaling:
+              mode: builtin
+              advertise-addresses: ["127.0.0.1:19132"]
+              stun-discovery: false
+          java:
+            auth-type: floodgate
+          notify-on-new-bedrock-update: false
+          config-version: 12
+          GEYSER
+
+      - name: Run compatibility checks in disposable world
+        working-directory: run
+        shell: bash
+        env:
+          PAPER_VERSION: ${{ matrix.paper }}
+          JAVA_VERSION: ${{ matrix.java }}
+          PROVIDERS: ${{ matrix.providers }}
+          CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
+          JAR_SHA256: ${{ needs.build.outputs.jar_sha256 }}
+          PROBE_SHA256: ${{ needs.build.outputs.probe_sha256 }}
+        run: |
+          set -euo pipefail
+          jars=(plugins/smartpack-*.jar)
+          test "${#jars[@]}" -eq 1
+          printf '%s  %s\n%s  plugins/compatibility-probe.jar\n' "$JAR_SHA256" "${jars[0]}" "$PROBE_SHA256" | sha256sum --check --strict
+          java -version
+          actual_java=$(java -XshowSettings:properties -version 2>&1 | awk '$1 == "java.specification.version" { print $3 }')
+          test "$actual_java" = "$JAVA_VERSION"
+
+          require_providers=false
+          if [[ "$PROVIDERS" == bedrock ]]; then
+            require_providers=true
+          else
+            echo "SKIP: Bedrock provider codec coverage (plain Paper run)."
+          fi
+
           echo 'eula=true' > eula.txt
           cat > server.properties <<'PROPERTIES'
           server-ip=127.0.0.1
@@ -89,19 +237,69 @@ jobs:
           level-type=minecraft:flat
           generator-settings={"layers":[{"block":"minecraft:bedrock","height":1}],"biome":"minecraft:plains"}
           PROPERTIES
-          set +e
-          timeout 240s java -Xms256M -Xmx1G -jar server.jar --nogui --noconsole > console.log 2>&1
-          status=$?
-          set -e
+          status=0
+          timeout 240s java -Xms256M -Xmx1G "-Dsmartpack.compatibility.requireBedrockProviders=$require_providers" \
+            -jar server.jar --nogui --noconsole > console.log 2>&1 || status=$?
           cat console.log
           test "$status" -eq 0
           grep -F "SMARTPACK_COMPATIBILITY_PASS $PAPER_VERSION" console.log
           if grep -F 'SMARTPACK_COMPATIBILITY_FAIL' console.log; then exit 1; fi
+          if [[ "$PROVIDERS" == bedrock ]]; then
+            for provider in Geyser-Spigot floodgate; do
+              grep -F "PASS: $provider encodes the SmartPacker status and four buttons with built-in icons" console.log
+              grep -F "PASS: $provider returns the selected button and handles dismissals" console.log
+            done
+          fi
+
+          result="paper-$PAPER_VERSION-java-$JAVA_VERSION-$PROVIDERS"
+          printf '%s %s %s %s\n' "$GITHUB_RUN_ATTEMPT" "$CANDIDATE_SHA" "$JAR_SHA256" "$result" | tee "$result.txt"
+
+      - name: Upload compatibility result
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-result-${{ github.run_attempt }}-${{ matrix.paper }}-${{ matrix.providers }}
+          path: run/paper-*.txt
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: paper-${{ matrix.paper }}-logs
+          name: paper-${{ matrix.paper }}-${{ matrix.providers }}-logs-${{ github.run_attempt }}
           path: |
             run/console.log
             run/logs/
             run/crash-reports/
+
+  verify:
+    name: Verify candidate and runtime results
+    needs: [build, runtime]
+    runs-on: ubuntu-latest
+    outputs:
+      attempt: ${{ steps.verify.outputs.attempt }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compatibility-result-${{ github.run_attempt }}-*
+          path: results
+          merge-multiple: true
+      - name: Require every result for this attempt and candidate
+        id: verify
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ needs.build.outputs.candidate_sha }}
+          JAR_SHA256: ${{ needs.build.outputs.jar_sha256 }}
+          BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Build is from a different attempt. Re-run all jobs."
+            exit 1
+          fi
+          for result in paper-1.21.11-java-21-plain paper-26.1.2-java-25-plain paper-26.3-java-25-{plain,bedrock}; do
+            expected="$GITHUB_RUN_ATTEMPT $CANDIDATE_SHA $JAR_SHA256 $result"
+            if [[ "$(cat "results/$result.txt")" != "$expected" ]]; then
+              echo "::error::Missing or mismatched result for $result. Re-run all jobs."
+              exit 1
+            fi
+          done
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
