@@ -28,6 +28,10 @@ SmartPack packs inventory materials into compact storage forms, such as nuggets 
 - Automatic discovery of reversible compression recipes, with optional validation for custom recipes.
 - Inventory-full feedback with extra-slot estimates.
 
+### Optional BlockNexus integration
+
+With compatible builds of both plugins installed, SmartPack offers newly packed blocks to your Nexus after manual or automatic inventory packing finishes. Carry a Nexus and bind the output block as you would for automatic pickups. Unmatched blocks and overflow stay in inventory. Packing a chest leaves all results in the chest.
+
 ## Requirements
 
 - Target compatibility: Paper 1.21.11 through 26.3 (one plugin JAR)

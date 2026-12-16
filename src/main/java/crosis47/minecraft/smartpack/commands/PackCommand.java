@@ -1061,6 +1061,9 @@ public final class PackCommand implements Listener {
             final PackResult finalResult,
             final PackRequest request
     ) {
+        if (!request.chestTarget() && execution.nexus != null) {
+            execution.nexus.deposit(plugin, player);
+        }
         if (request.automatic()) {
             sendAutoPackFeedback(player, execution, finalResult);
             return;
@@ -1670,6 +1673,9 @@ public final class PackCommand implements Listener {
         Predicate<Material> excluded = input -> plugin.isPackInputExcluded(playerId, input)
                 || execution.nextRunExclusions.contains(input);
 
+        if (!request.chestTarget() && execution.nexus == null && Bukkit.getPluginManager().isPluginEnabled("BlockNexus")) {
+            execution.nexus = new PackedBlocks();
+        }
         execution.syncTrackedInventory(
                 countContentsByMaterial(inventory.getStorageContents()),
                 collectTrackableInputMaterials(rules, excluded)
@@ -1765,7 +1771,7 @@ public final class PackCommand implements Listener {
                 continue;
             }
 
-            AttemptResult attempt = tryPack(inventory, rule);
+            AttemptResult attempt = tryPack(inventory, rule, execution.nexus);
 
             if (attempt.inventoryChanged()) {
                 inventoryChangedDuringPass = true;
@@ -1868,6 +1874,10 @@ public final class PackCommand implements Listener {
     }
 
     private AttemptResult tryPack(final Inventory inventory, final PackRule rule) {
+        return tryPack(inventory, rule, null);
+    }
+
+    private AttemptResult tryPack(final Inventory inventory, final PackRule rule, final PackedBlocks nexus) {
         ItemStack[] source = cloneContents(inventory.getStorageContents());
         int stackLimit = inventory.getMaxStackSize();
         PackingPlan plan = simulatePacking(source, stackLimit, rule);
@@ -1880,6 +1890,9 @@ public final class PackCommand implements Listener {
         }
 
         inventory.setStorageContents(plan.packedContents());
+        if (nexus != null) {
+            nexus.record(source, plan.packedContents());
+        }
         return new AttemptResult((int) plan.outputProduced(), (int) plan.inputConsumed(), false);
     }
 
@@ -3077,6 +3090,7 @@ public final class PackCommand implements Listener {
     }
 
     private static final class PackExecution {
+        private PackedBlocks nexus;
 
         private Set<Material> nextRunExclusions;
         private boolean hadValidAttempt;
